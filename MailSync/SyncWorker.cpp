@@ -359,21 +359,25 @@ void SyncWorker::idleCycleIteration()
         // Foreground results should reach the renderer immediately; background
         // folder scans retain their normal 500 ms batching window.
         store->setStreamDelay(0);
-        while (true) {
-            string id;
-            {
-                unique_lock<mutex> lock(idleMtx);
-                if (idleFetchBodyIDs.empty()) break;
-                id = idleFetchBodyIDs.back();
-                idleFetchBodyIDs.pop_back();
-            }
-            auto message = store->find<Message>(Query().equal("id", id));
-            if (message) syncSmarterMailMessageBody(message.get());
-        }
         TaskProcessor taskProcessor { account, store, nullptr };
         taskProcessor.cleanupOldTasksAtRuntime();
         auto tasks = store->findAll<Task>(Query().equal("accountId", account->id()).equal("status", "remote"));
         for (auto & task : tasks) taskProcessor.performRemote(task.get());
+
+        // Check for queued sends again between body downloads. The wait returns
+        // immediately while more requested bodies are pending.
+        string id;
+        {
+            unique_lock<mutex> lock(idleMtx);
+            if (!idleFetchBodyIDs.empty()) {
+                id = idleFetchBodyIDs.back();
+                idleFetchBodyIDs.pop_back();
+            }
+        }
+        if (!id.empty()) {
+            auto message = store->find<Message>(Query().equal("id", id));
+            if (message) syncSmarterMailMessageBody(message.get());
+        }
         waitForAPIWork();
         return;
     }

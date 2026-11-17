@@ -95,11 +95,11 @@ public:
 private:
     std::shared_ptr<Account> account;
     std::string baseUrl;
-    long requestTimeout = 0;
+    long requestTimeout = 60;
 
     void authenticate(bool force = false);
     nlohmann::json requestJSON(const std::string & path, const std::string & method = "GET",
-                               const nlohmann::json & payload = nullptr);
+                               const nlohmann::json & payload = nullptr, bool submittingMessage = false);
     std::string requestText(const std::string & path, const nlohmann::json & payload);
     std::string inlineAttachmentBytes(const std::string & relativeUrl);
     static void requireSuccess(const nlohmann::json & response, const std::string & operation);

@@ -35,13 +35,31 @@ string normalizedBase(string value) {
     return value;
 }
 
-json performJSON(const string & url, const string & method, const string & token, const json & payload, long timeout = 0) {
+constexpr long composeRequestTimeout = 120;
+
+SyncException unconfirmedSend() {
+    return SyncException("smartermail-send-unconfirmed",
+        "SmarterMail did not confirm delivery. Check Sent before trying again.", false);
+}
+
+json performJSON(const string & url, const string & method, const string & token, const json & payload,
+                 long timeout, bool submittingMessage = false) {
     string serialized = payload.is_null() ? "" : payload.dump();
     CURL * request = CreateJSONRequest(
         url, method, token.empty() ? "" : "Bearer " + token,
         serialized.empty() ? nullptr : serialized.c_str());
-    if (timeout) curl_easy_setopt(request, CURLOPT_TIMEOUT, timeout);
-    HTTPResponse response = PerformRequestWithStatus(request);
+    curl_easy_setopt(request, CURLOPT_TIMEOUT, timeout);
+    HTTPResponse response;
+    try {
+        response = PerformRequestWithStatus(request);
+    } catch (SyncException &) {
+        // The connection can fail after the server accepted the message.
+        if (submittingMessage) throw unconfirmedSend();
+        throw;
+    }
+    if (submittingMessage && (response.status == 408 || response.status >= 500)) {
+        throw unconfirmedSend();
+    }
     if (response.status < 200 || response.status > 209) {
         throw SyncException("smartermail-http-" + to_string(response.status),
             url + " returned HTTP " + to_string(response.status), response.status != 401 && response.status != 403);
@@ -219,20 +237,24 @@ void SmarterMailClient::authenticate(bool force) {
     saveToken(account->id(), accessToken);
 }
 
-json SmarterMailClient::requestJSON(const string & path, const string & method, const json & payload) {
+json SmarterMailClient::requestJSON(const string & path, const string & method, const json & payload,
+                                   bool submittingMessage) {
     authenticate();
-    try {
-        json response = performJSON(baseUrl + path, method, tokenFor(account->id()), payload, requestTimeout);
+    auto run = [&]() {
+        auto timeout = submittingMessage ? composeRequestTimeout : requestTimeout;
+        json response = performJSON(baseUrl + path, method, tokenFor(account->id()), payload,
+                                    timeout, submittingMessage);
         requireSuccess(response, path);
         return response;
+    };
+    try {
+        return run();
     } catch (SyncException & first) {
-        if (first.toJSON().dump().find("smartermail-http-401") == string::npos) throw;
+        if (first.key != "smartermail-http-401") throw;
         // Tokens are process-local and can expire at any point. Re-authenticate once;
         // a repeated transport or API failure is allowed to propagate to the worker.
         authenticate(true);
-        json response = performJSON(baseUrl + path, method, tokenFor(account->id()), payload, requestTimeout);
-        requireSuccess(response, path);
-        return response;
+        return run();
     }
 }
 
@@ -240,8 +262,10 @@ string SmarterMailClient::requestText(const string & path, const json & payload)
     authenticate();
     auto run = [&]() {
         string serialized = payload.dump();
-        HTTPResponse response = PerformRequestWithStatus(CreateJSONRequest(
-            baseUrl + path, "POST", "Bearer " + tokenFor(account->id()), serialized.c_str()));
+        CURL * request = CreateJSONRequest(
+            baseUrl + path, "POST", "Bearer " + tokenFor(account->id()), serialized.c_str());
+        curl_easy_setopt(request, CURLOPT_TIMEOUT, requestTimeout);
+        HTTPResponse response = PerformRequestWithStatus(request);
         if (response.status < 200 || response.status > 209) {
             throw SyncException("smartermail-http-" + to_string(response.status),
                 path + " returned HTTP " + to_string(response.status), response.status != 401 && response.status != 403);
@@ -373,24 +397,30 @@ string SmarterMailClient::materializeInlineImageUrls(const string & html) {
 
 void SmarterMailClient::sendMessage(const json & payload) {
     // No SMTP fallback/retry after an ambiguous submission: it could duplicate delivery.
-    requestJSON("/mail/message-put", "POST", payload);
+    requestJSON("/mail/message-put", "POST", payload, true);
 }
 
 void SmarterMailClient::uploadComposeAttachment(const string & guid, const string & filename,
                                                const string & contentType, const string & bytes) {
     authenticate();
-    CURL * request = CreateJSONRequest(baseUrl + "/mail/attachment/" + guid, "POST", "Bearer " + tokenFor(account->id()));
-    curl_mime * form = curl_mime_init(request);
-    curl_mimepart * part = curl_mime_addpart(form);
-    curl_mime_name(part, "file");
-    curl_mime_filename(part, filename.c_str());
-    curl_mime_type(part, contentType.c_str());
-    curl_mime_data(part, bytes.data(), bytes.size());
-    curl_easy_setopt(request, CURLOPT_MIMEPOST, form);
-    HTTPResponse response;
-    try { response = PerformRequestWithStatus(request); }
-    catch (...) { curl_mime_free(form); throw; }
-    curl_mime_free(form);
+    auto upload = [&]() {
+        CURL * request = CreateJSONRequest(baseUrl + "/mail/attachment/" + guid, "POST",
+                                          "Bearer " + tokenFor(account->id()));
+        curl_easy_setopt(request, CURLOPT_TIMEOUT, composeRequestTimeout);
+        unique_ptr<curl_mime, decltype(&curl_mime_free)> form(curl_mime_init(request), curl_mime_free);
+        curl_mimepart * part = curl_mime_addpart(form.get());
+        curl_mime_name(part, "file");
+        curl_mime_filename(part, filename.c_str());
+        curl_mime_type(part, contentType.c_str());
+        curl_mime_data(part, bytes.data(), bytes.size());
+        curl_easy_setopt(request, CURLOPT_MIMEPOST, form.get());
+        return PerformRequestWithStatus(request);
+    };
+    auto response = upload();
+    if (response.status == 401) {
+        authenticate(true);
+        response = upload();
+    }
     if (response.status < 200 || response.status >= 300)
         throw SyncException("smartermail-attachment-upload", "SmarterMail rejected the attachment upload; no message was sent.", false);
     if (!response.body.empty()) {

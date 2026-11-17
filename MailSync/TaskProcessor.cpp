@@ -1930,9 +1930,17 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
     // to ensure that - even if we don't report failures properly - we never
     // get a send task "stuck" in the queue sending over and over. All retries
     // are user-triggered and create a new task.
-    if (task->data().count("_performRemoteRan")) { return; }
-    task->data()["_performRemoteRan"] = true;
-    store->save(task);
+    if (task->data().count("_performRemoteRan")) {
+        if (account->usesSmarterMailAPI()) {
+            throw SyncException("smartermail-send-unconfirmed",
+                "SummerMail stopped before it could confirm delivery. Check Sent before trying again.", false);
+        }
+        return;
+    }
+    if (!account->usesSmarterMailAPI()) {
+        task->data()["_performRemoteRan"] = true;
+        store->save(task);
+    }
 
     // load the draft and body from the task
     json & draftJSON = task->data()["draft"];
@@ -2007,12 +2015,18 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         }
         logger->info("-- Sending through SmarterMail message-put (reply={}, forward={}, attachments={})",
             payload.value("isReply", false), payload.value("isForward", false), attachments.size());
+        // Preparation can run again after interruption. Persist the guard
+        // immediately before submission, since repeating that POST can send twice.
+        task->data()["_performRemoteRan"] = true;
+        store->save(task);
         client.sendMessage(payload);
         // The server owns the Sent copy and its IDs. Never IMAP-append a second
         // locally-built MIME copy or retry via SMTP after this point.
         if (draft.remoteUID() && draft.remoteUID() <= UINT32_MAX - 5) {
             try { client.remove(draft.remoteFolder().value("path", ""), {draft.remoteUID()}); }
-            catch (const SyncException &) { logger->warn("SmarterMail sent the message; remote draft cleanup failed."); }
+            catch (const SyncException & ex) {
+                logger->warn("SmarterMail sent the message; remote draft cleanup failed ({})", ex.key);
+            }
         }
         if (existing) store->remove(existing.get());
         MailUtils::wakeAllWorkers();
