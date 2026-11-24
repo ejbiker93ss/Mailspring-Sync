@@ -31,6 +31,7 @@
 #include "SmarterMailClient.hpp"
 #include "ReplyHeaders.hpp"
 #include "SmarterMailCompose.hpp"
+#include "SmarterMailAttachments.hpp"
 #include "MoveResult.hpp"
 #include <MailCore/MCIMAPSearchExpression.h>
 
@@ -1988,21 +1989,25 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
             if (!attachment || !attachment->data()) throw SyncException("smartermail-missing-attachment", "An attachment is unavailable; no email was sent.", false);
             auto data = attachment->data();
             const string bytes((const char *)data->bytes(), data->length());
-            const string type = file.contentType().empty() ? "application/octet-stream" : file.contentType();
+            const string type = SmarterMailAttachments::contentType(file.contentType(), bytes);
+            const string dataUrl = type.rfind("image/", 0) == 0
+                ? "data:" + type + ";base64," + MailUtils::toBase64(bytes.data(), bytes.size()) : "";
+            if (!plaintext && !dataUrl.empty() && SmarterMailAttachments::embeddedDataImage(body, dataUrl)) continue;
             // Match the reference client: embed inline images as data URLs;
             // message-put's inline attachment flags are unreliable in Outlook.
             if (!plaintext && file.contentId().is_string() && type.rfind("image/", 0) == 0) {
                 string cid = file.contentId().get<string>();
                 if (cid.size() > 2 && cid.front() == '<' && cid.back() == '>') cid = cid.substr(1, cid.size() - 2);
                 const string needle = "cid:" + cid;
-                const string replacement = "data:" + type + ";base64," + MailUtils::toBase64(bytes.data(), bytes.size());
+                const string & replacement = dataUrl;
                 size_t at = 0; bool embedded = false;
                 while (!cid.empty() && (at = body.find(needle, at)) != string::npos) {
                     body.replace(at, needle.size(), replacement); at += replacement.size(); embedded = true;
                 }
                 if (embedded) continue;
             }
-            const string filename = SmarterMailCompose::uniqueAttachmentName(file.filename(), originalNames, stagedNames);
+            const string filename = SmarterMailCompose::uniqueAttachmentName(
+                SmarterMailAttachments::uploadName(file.filename(), type), originalNames, stagedNames);
             client.uploadComposeAttachment(composeGuid, filename, type, bytes);
             attachments.push_back({{"filename", filename}, {"fileName", filename}, {"Filename", filename}, {"FileName", filename},
                 {"attachmentName", filename}, {"AttachmentName", filename}, {"name", filename}, {"Name", filename},

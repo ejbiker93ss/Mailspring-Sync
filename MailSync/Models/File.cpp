@@ -107,7 +107,8 @@ void File::setContentId(string s) {
 }
 
 string File::contentType() {
-    return _data["contentType"].get<string>();
+    const auto type = _data.find("contentType");
+    return type != _data.end() && type->is_string() ? type->get<string>() : "";
 }
 
 vector<string> File::columnsForQuery() {
