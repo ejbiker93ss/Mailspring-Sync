@@ -136,6 +136,19 @@ struct ParsedCalEvent {
     ICalendarEvent * icsEvent; // owned by a corresponding ICalendar kept alive in parsedCalendars
 };
 
+static shared_ptr<Event> findCalendarEvent(MailStore *store, const string &accountId,
+                                           const string &calendarId, const ICalendarEvent &event) {
+    // Resolve the same primary key the Event constructor uses before trying to insert.
+    auto id = MailUtils::idForEvent(accountId, calendarId, event.UID, event.RecurrenceId);
+    auto byId = Query().equal("id", id);
+    if (auto existing = store->find<Event>(byId)) return existing;
+
+    // Older and locally created rows can have a different ID for the same event.
+    auto byCalendarIdentity = Query().equal("calendarId", calendarId)
+        .equal("icsuid", event.UID).equal("recurrenceId", event.RecurrenceId);
+    return store->find<Event>(byCalendarIdentity);
+}
+
 static string firstPropVal(json attrs, string key, string fallback = "") {
     if (!attrs.count(key)) return fallback;
     if (!attrs[key].size()) return fallback;
@@ -1924,18 +1937,7 @@ void DAVWorker::runForCalendar(string calendarId, string name, string url) {
         {
             MailStoreTransaction transaction{store, "runForCalendar:insertions"};
             for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event by icsUID + recurrenceId to update in place
-                // Master events have empty recurrenceId, exceptions have the occurrence date
-                auto query = Query().equal("calendarId", calendarId).equal("icsuid", icsUID);
-                if (!recurrenceId.empty()) {
-                    query.equal("recurrenceId", recurrenceId);
-                } else {
-                    query.equal("recurrenceId", "");
-                }
-                auto existing = store->find<Event>(query);
+                auto existing = findCalendarEvent(store, account->id(), calendarId, *pe.icsEvent);
 
                 if (existing) {
                     existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
@@ -2121,18 +2123,6 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
         return false;
     }
 
-    // Pre-load all events for this calendar into an in-memory map.
-    // This avoids per-event store->find() queries inside write transactions.
-    // Key: "icsUID\0recurrenceId" (null separator avoids ambiguity)
-    map<string, shared_ptr<Event>> existingEvents;
-    {
-        auto allEvents = store->findAll<Event>(Query().equal("calendarId", calendarId));
-        for (auto & e : allEvents) {
-            string key = e->icsUID() + '\0' + e->recurrenceId();
-            existingEvents[key] = e;
-        }
-    }
-
     // Process direct data (from incremental sync with full calendar-data)
     if (!directData.empty()) {
         // Phase 1: Parse ICS data OUTSIDE the transaction
@@ -2160,13 +2150,7 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             auto range = getCalendarSyncRange();
             MailStoreTransaction transaction{store, "syncToken:direct"};
             for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event from pre-loaded map
-                string key = icsUID + '\0' + recurrenceId;
-                auto it = existingEvents.find(key);
-                auto existing = (it != existingEvents.end()) ? it->second : nullptr;
+                auto existing = findCalendarEvent(store, account->id(), calendarId, *pe.icsEvent);
 
                 if (existing) {
                     existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
@@ -2181,7 +2165,6 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
                         auto newEvent = make_shared<Event>(pe.etag, account->id(), calendarId, pe.icsData, pe.icsEvent);
                         newEvent->setHref(pe.href);
                         store->save(newEvent.get());
-                        existingEvents[key] = newEvent;
                     }
                     // else: quietly ignore - event is outside our sync window
                 }
@@ -2229,13 +2212,7 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             auto range = getCalendarSyncRange();
             MailStoreTransaction transaction{store, "syncToken:multiget"};
             for (auto & pe : parsedEvents) {
-                string icsUID = pe.icsEvent->UID;
-                string recurrenceId = pe.icsEvent->RecurrenceId;
-
-                // Look up existing event from pre-loaded map
-                string key = icsUID + '\0' + recurrenceId;
-                auto it = existingEvents.find(key);
-                auto existing = (it != existingEvents.end()) ? it->second : nullptr;
+                auto existing = findCalendarEvent(store, account->id(), calendarId, *pe.icsEvent);
 
                 if (existing) {
                     existing->applyICSEventData(pe.etag, pe.href, pe.icsData, pe.icsEvent);
@@ -2249,7 +2226,6 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
                         auto newEvent = make_shared<Event>(pe.etag, account->id(), calendarId, pe.icsData, pe.icsEvent);
                         newEvent->setHref(pe.href);
                         store->save(newEvent.get());
-                        existingEvents[key] = newEvent;
                     }
                 }
             }
@@ -2257,7 +2233,6 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
         }
     }
 
-    // Delete removed items - identify deletions outside the transaction, then remove inside
     if (!deletedHrefs.empty()) {
         // Build a set of normalized hrefs for O(1) lookup
         set<string> deletedHrefSet;
@@ -2265,13 +2240,13 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             deletedHrefSet.insert(normalizeHref(href));
         }
 
-        // Use the pre-loaded existingEvents map to find events to delete by href.
-        // href is in the JSON data column (not directly queryable), so we scan the map.
+        MailStoreTransaction transaction{store, "syncToken:deletions"};
+        auto calendarEvents = Query().equal("calendarId", calendarId);
+        auto existingEvents = store->findAll<Event>(calendarEvents);
         vector<shared_ptr<Event>> eventsToDelete;
         set<string> deletedMasterUIDs;
 
-        for (auto & pair : existingEvents) {
-            auto & e = pair.second;
+        for (auto & e : existingEvents) {
             if (deletedHrefSet.count(normalizeHref(e->href()))) {
                 if (e->recurrenceId().empty()) {
                     deletedMasterUIDs.insert(e->icsUID());
@@ -2282,8 +2257,7 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
 
         // Cascade: remove exceptions whose master was deleted
         if (!deletedMasterUIDs.empty()) {
-            for (auto & pair : existingEvents) {
-                auto & e = pair.second;
+            for (auto & e : existingEvents) {
                 if (deletedHrefSet.count(normalizeHref(e->href()))) continue;
                 if (!e->recurrenceId().empty() && deletedMasterUIDs.count(e->icsUID())) {
                     eventsToDelete.push_back(e);
@@ -2291,8 +2265,6 @@ bool DAVWorker::runForCalendarWithSyncToken(string calendarId, string url, share
             }
         }
 
-        // Short transaction: only remove() calls
-        MailStoreTransaction transaction{store, "syncToken:deletions"};
         for (auto & e : eventsToDelete) {
             store->remove(e.get());
         }
