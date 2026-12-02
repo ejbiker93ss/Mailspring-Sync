@@ -25,6 +25,9 @@ struct SmarterMailMessageBody {
     std::string mime;
     // Keep the readable API body when optional original-image recovery fails.
     std::string structuredMime;
+    std::string recipientHeaders;
+    std::string rawRecipientHeaders;
+    nlohmann::json recipientFields;
     // Safe diagnostics for malformed upstream responses: field names, JSON
     // types, and collection/string sizes only. Never contains message text.
     std::string responseShape;

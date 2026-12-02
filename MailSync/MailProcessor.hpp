@@ -45,6 +45,7 @@ public:
     bool retrievedMessageBody(Message * message, MessageParser * parser,
                               const function<string(const string &)> & htmlTransform = nullptr);
     void repairSmarterMailThread(Message * message, MessageHeader * header, const string & parentMessageId = "");
+    void indexRecoveredMessageRecipients(Message * message);
     bool retrievedFileData(File * file, Data * data);
     void unlinkMessagesMatchingQuery(Query & query, int phase);
     void deleteMessagesStillUnlinkedFromPhase(int phase);

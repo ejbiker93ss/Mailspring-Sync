@@ -533,6 +533,13 @@ SmarterMailMessageBody SmarterMailClient::messageBody(const string & folder, uin
         response.count("raw") && response["raw"].is_string()) {
         raw = response["raw"].get<string>();
     }
+    if (detail.contains("header") && detail["header"].is_string()) {
+        result.recipientHeaders = SmarterMailHeaders::recipientMime(detail["header"].get_ref<const string &>());
+    }
+    result.rawRecipientHeaders = SmarterMailHeaders::recipientMime(raw);
+    for (const char * field : {"to", "toEmail", "cc", "bcc"}) {
+        if (detail.contains(field)) result.recipientFields[field] = detail[field];
+    }
     result.structuredMime = SmarterMailRawMessage::structuredBodyMime(html, text);
     if (!result.structuredMime.empty()) {
         result.structuredMime = SmarterMailHeaders::mime(detail) + result.structuredMime;

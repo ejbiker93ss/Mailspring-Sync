@@ -6,6 +6,30 @@
 #include <string>
 
 namespace SmarterMailHeaders {
+inline std::string recipientMime(const std::string & source) {
+    std::string result;
+    bool recipient = false;
+    size_t start = 0;
+    while (start < source.size()) {
+        const auto newline = source.find('\n', start);
+        auto end = newline == std::string::npos ? source.size() : newline;
+        if (end > start && source[end - 1] == '\r') --end;
+        if (end == start) break;
+        if (source[start] != ' ' && source[start] != '\t') {
+            const auto colon = source.find(':', start);
+            if (colon >= end || colon == start) break;
+            auto field = source.substr(start, colon - start);
+            if (field.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos) break;
+            for (char & c : field) c = (char)std::tolower((unsigned char)c);
+            recipient = field == "to" || field == "cc" || field == "bcc";
+        }
+        if (recipient) result += source.substr(start, end - start) + "\r\n";
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    return result;
+}
+
 inline std::string decoded(std::string input) {
     // SmarterMail JSON may HTML-encode the RFC header, not just its body.
     for (const auto & pair : {std::make_pair("&lt;", "<"), std::make_pair("&gt;", ">"),

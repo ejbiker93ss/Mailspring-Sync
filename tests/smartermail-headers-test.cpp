@@ -19,4 +19,10 @@ int main() {
     assert(mime(nested).find("Message-ID: <Case@host>") == 0);
     assert(mime(nested).find("References: <root@host> <parent@host>") != std::string::npos);
     assert(ids("<valid@host>\r\nBcc: victim").find("Bcc") == std::string::npos);
+    assert(recipientMime("From: sender@example.com\r\ntO: \"Last, First\" <to@example.com>,\r\n"
+                         "\tsecond@example.com\r\nCc: cc@example.com\r\nBcc: bcc@example.com\r\n"
+                         "Subject: Test\r\n\r\nTo: quoted@example.com\r\n") ==
+           "tO: \"Last, First\" <to@example.com>,\r\n\tsecond@example.com\r\n"
+           "Cc: cc@example.com\r\nBcc: bcc@example.com\r\n");
+    assert(recipientMime("<html>\nTo: in-body@example.com\n</html>").empty());
 }

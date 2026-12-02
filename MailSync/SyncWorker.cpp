@@ -200,7 +200,7 @@ static Address * smAddress(const json & value) {
 }
 
 static Array * smAddresses(const json & value) {
-    Array * result = new Array();
+    Array * result = Array::array();
     if (value.is_array()) {
         for (const auto & item : value) {
             Address * address = smAddress(item);
@@ -219,6 +219,33 @@ static Array * smAddresses(const json & value) {
         if (address) result->addObject(address);
     }
     return result;
+}
+
+static size_t smRecipientCount(Message * message) {
+    return message->to().size() + message->cc().size() + message->bcc().size();
+}
+
+static void fillSmRecipients(json & contacts, Array * addresses) {
+    if (!contacts.empty() || !addresses) return;
+    for (unsigned int i = 0; i < addresses->count(); ++i) {
+        auto address = (Address *)addresses->objectAtIndex(i);
+        if (!address || !address->mailbox() || address->mailbox()->length() == 0) continue;
+        if (contacts.is_null()) contacts = json::array();
+        contacts.push_back(MailUtils::contactJSONFromAddress(address));
+    }
+}
+
+static void fillSmRecipients(Message * message, MessageHeader * header) {
+    fillSmRecipients(message->to(), header->to());
+    fillSmRecipients(message->cc(), header->cc());
+    fillSmRecipients(message->bcc(), header->bcc());
+}
+
+static void fillSmRecipients(Message * message, const string & headers) {
+    if (headers.empty()) return;
+    const string mime = headers + "\r\n";
+    auto parser = MessageParser::messageParserWithData(Data::dataWithBytes(mime.data(), (unsigned int)mime.size()));
+    if (parser) fillSmRecipients(message, parser->header());
 }
 
 static time_t smDate(const string & value) {
@@ -1176,6 +1203,8 @@ bool SyncWorker::syncSmarterMailMessages()
                     .equal("remoteFolderId", folder->id()).equal("remoteUID", (double)uid));
                 if (local) processor->updateMessage(local.get(), value, *folder, startedAt);
                 else local = processor->insertFallbackToUpdateMessage(value, *folder, startedAt);
+                const auto previousRecipients = smRecipientCount(local.get());
+                fillSmRecipients(local.get(), value->header());
                 const string preview = smString(remote, {"preview", "shortPreview", "previewText", "messagePreview"});
                 if (!preview.empty()) local->setSnippet(preview.substr(0, 400));
                 // The list response is the cheap, server-provided signal that
@@ -1195,6 +1224,9 @@ bool SyncWorker::syncSmarterMailMessages()
                 if (!hasAttachments) local->_data["smAttachmentHydratedV1"] = true;
                 local->setSyncedAt(startedAt);
                 store->save(local.get());
+                if (smRecipientCount(local.get()) > previousRecipients) {
+                    processor->indexRecoveredMessageRecipients(local.get());
+                }
                 value->release();
             }
             skip += (unsigned int)page.messages.size();
@@ -1274,6 +1306,14 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
     message->_data["smHtmlRepairAttempt"] = time(0);
     store->save(message);
     SmarterMailMessageBody body = client.messageBody(path, message->remoteUID());
+    string fetchedRecipientHeaders;
+    bool requestedRawMime = false;
+    auto loadRawMime = [&]() {
+        requestedRawMime = true;
+        string raw = client.rawMessage(path, message->remoteUID());
+        if (fetchedRecipientHeaders.empty()) fetchedRecipientHeaders = SmarterMailHeaders::recipientMime(raw);
+        return raw;
+    };
     const bool hasAttachments = body.hasAttachments || message->_data.value("smHasAttachments", false);
     bool attachmentMimeLoaded = !hasAttachments;
     bool usedRawMime = false;
@@ -1283,7 +1323,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         message->_data["smImageRepairAttempt"] = time(0);
         store->save(message);
         try {
-            const string original = client.rawMessage(path, message->remoteUID());
+            const string original = loadRawMime();
             if (SmarterMailRawMessage::isOriginalDisplayMime(original)) {
                 body.mime = original;
                 usedRawMime = true;
@@ -1297,7 +1337,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         // Raw RFC822 is a compatibility fallback only. Running it beside or
         // after a valid structured response makes SmarterMail serialize extra
         // work and has returned a lone closing MIME delimiter on this server.
-        body.mime = client.rawMessage(path, message->remoteUID());
+        body.mime = loadRawMime();
         usedRawMime = true;
     }
     auto parseAndStore = [&](const string & mime) {
@@ -1328,7 +1368,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         // The structured endpoint sometimes supplies only a closing MIME
         // boundary. Its raw route contains the real multipart body, but is
         // intentionally reserved for this malformed-body fallback.
-        const string raw = client.rawMessage(path, message->remoteUID());
+        const string raw = loadRawMime();
         if (!raw.empty()) {
             usedRawMime = true;
             parsedBody = parseAndStore(raw);
@@ -1436,7 +1476,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         // enhancement: a malformed raw-content response must never replace a
         // valid body or leave the reading pane spinning.
         try {
-            const string raw = client.rawMessage(path, message->remoteUID());
+            const string raw = loadRawMime();
             if (!raw.empty()) {
                 auto rawBody = parseAndStore(raw);
                 if (rawBody.second) {
@@ -1480,7 +1520,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
     // Never add compatibility probes to the click-to-body critical path. Older
     // servers omit RFC headers from structured detail; heal those in background.
     if (background && missingHeaders && !body.mime.empty() && !usedRawMime) {
-        const string raw = client.rawMessage(path, message->remoteUID());
+        const string raw = loadRawMime();
         if (!raw.empty()) {
             auto rawParser = MessageParser::messageParserWithData(Data::dataWithBytes(raw.data(), (unsigned int)raw.size()));
             if (rawParser && !rawParser->header()->isMessageIDAutoGenerated()) header = rawParser->header();
@@ -1498,6 +1538,31 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
             if (parent && parent->id() != message->id()) parentId = parent->id();
         }
     }
+    const auto previousRecipients = smRecipientCount(message);
+    fillSmRecipients(message, parser->header());
+    fillSmRecipients(message, body.recipientHeaders);
+    fillSmRecipients(message, body.rawRecipientHeaders);
+    fillSmRecipients(message, fetchedRecipientHeaders);
+    if (body.recipientFields.is_object()) {
+        if (message->to().empty()) {
+            fillSmRecipients(message->to(), smAddresses(body.recipientFields.value("to", json())));
+            if (message->to().empty()) {
+                fillSmRecipients(message->to(), smAddresses(body.recipientFields.value("toEmail", json())));
+            }
+        }
+        if (message->cc().empty()) fillSmRecipients(message->cc(), smAddresses(body.recipientFields.value("cc", json())));
+        if (message->bcc().empty()) fillSmRecipients(message->bcc(), smAddresses(body.recipientFields.value("bcc", json())));
+    }
+    // Older Sent Items can have a complete cached body but no recipient metadata.
+    // Consult the original headers only when the detail response has none.
+    if (!requestedRawMime && smFolderRole(path) == "sent" && smRecipientCount(message) == 0) {
+        try {
+            loadRawMime();
+            fillSmRecipients(message, fetchedRecipientHeaders);
+        } catch (const SyncException &) {
+            logger->warn("SmarterMail recipient headers unavailable for UID {}", message->remoteUID());
+        }
+    }
     processor->repairSmarterMailThread(message, header, parentId);
     message->_data["smHydratedV1"] = background || !missingHeaders;
     message->_data["smAttachmentHydratedV1"] = attachmentMimeLoaded;
@@ -1511,6 +1576,9 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         message->remoteUID(), header->references() ? header->references()->count() : 0,
         !parentId.empty(), message->_data["smThreadHydratedV2"].get<bool>());
     store->save(message);
+    if (smRecipientCount(message) > previousRecipients) {
+        processor->indexRecoveredMessageRecipients(message);
+    }
     const auto elapsed = chrono::duration_cast<chrono::milliseconds>(
         chrono::steady_clock::now() - startedAt).count();
     logger->info("Loaded SmarterMail message body for UID {} in {} ms",

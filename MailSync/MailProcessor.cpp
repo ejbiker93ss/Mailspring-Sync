@@ -733,6 +733,14 @@ void MailProcessor::deleteMessagesStillUnlinkedFromPhase(int phase)
     }
 }
 
+void MailProcessor::indexRecoveredMessageRecipients(Message * message) {
+    auto thread = store->find<Thread>(Query().equal("id", message->threadId()));
+    if (!thread) return;
+    const auto previousSearchRowId = thread->searchRowId();
+    appendToThreadSearchContent(thread.get(), message, nullptr);
+    if (thread->searchRowId() != previousSearchRowId) store->save(thread.get());
+}
+
 void MailProcessor::appendToThreadSearchContent(Thread * thread, Message * messageToAppendOrNull, String * bodyToAppendOrNull) {
     string to = "";
     string from = "";
