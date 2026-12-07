@@ -31,6 +31,7 @@
 #include "XOAuth2TokenManager.hpp"
 #include "FolderSyncPolicy.hpp"
 #include "SmarterMailClient.hpp"
+#include "SmarterMailCompose.hpp"
 #include "SmarterMailHeaders.hpp"
 #include "SmarterMailRawMessage.hpp"
 #include "MoveResult.hpp"
@@ -248,29 +249,16 @@ static void fillSmRecipients(Message * message, const string & headers) {
     if (parser) fillSmRecipients(message, parser->header());
 }
 
-static time_t smDate(const string & value) {
-    if (value.empty()) return time(0);
-    // The first 19 characters of every SmarterMail ISO variant are local date/time.
-    // Apply a trailing numeric offset when present; Z values are already UTC.
-    tm parsed = {};
-    istringstream input(value.substr(0, 19));
-    input >> get_time(&parsed, "%Y-%m-%dT%H:%M:%S");
-    if (input.fail()) return time(0);
-#if defined(_WIN32)
-    time_t result = _mkgmtime(&parsed);
-#else
-    time_t result = timegm(&parsed);
-#endif
-    size_t sign = value.find_last_of("+-");
-    if (sign > 18 && sign + 5 < value.size()) {
-        try {
-            int hours = stoi(value.substr(sign + 1, 2));
-            int minutes = stoi(value.substr(sign + 4, 2));
-            int seconds = hours * 3600 + minutes * 60;
-            result += value[sign] == '+' ? -seconds : seconds;
-        } catch (...) {}
-    }
-    return result;
+static time_t smDate(const json & remote) {
+    const time_t date = MoveResult::rowDate(remote);
+    return date ? date : time(0);
+}
+
+// Cuts at a character boundary; half a UTF-8 sequence cannot be saved as JSON.
+static string smSnippet(const string & preview) {
+    size_t length = min<size_t>(preview.size(), 400);
+    while (length < preview.size() && length > 0 && ((unsigned char)preview[length] & 0xC0) == 0x80) --length;
+    return preview.substr(0, length);
 }
 
 static IMAPMessage * smMessage(const json & remote, const string & folderPath) {
@@ -289,7 +277,7 @@ static IMAPMessage * smMessage(const json & remote, const string & folderPath) {
     if (messageId.empty()) messageId = "smartermail-" + folderPath + "-" + to_string(uid);
     header->setMessageID(AS_MCSTR(messageId));
     header->setSubject(AS_MCSTR(smString(remote, {"subject"})));
-    time_t date = smDate(smString(remote, {"internalDate", "date", "dateSent", "dateReceived", "receivedDate"}));
+    time_t date = smDate(remote);
     header->setDate(date);
     header->setReceivedDate(date);
     json from = remote.count("from") ? remote["from"] : json();
@@ -403,7 +391,15 @@ void SyncWorker::idleCycleIteration()
         }
         if (!id.empty()) {
             auto message = store->find<Message>(Query().equal("id", id));
-            if (message) syncSmarterMailMessageBody(message.get());
+            try {
+                if (message) syncSmarterMailMessageBody(message.get());
+            } catch (const SyncException & ex) {
+                // This worker also sends, moves and flags mail. Letting the error
+                // out would pause all of that because one body was unavailable.
+                logger->warn("SmarterMail body unavailable for {} ({})", id, ex.key);
+            } catch (const json::exception & ex) {
+                logger->warn("SmarterMail returned an unexpected body response for {} ({})", id, ex.what());
+            }
         }
         waitForAPIWork();
         return;
@@ -641,7 +637,14 @@ void SyncWorker::markAllFoldersBusy() {
 bool SyncWorker::syncNow()
 {
     AutoreleasePool pool;
-    if (account->usesSmarterMailAPI()) return syncSmarterMailMessages();
+    if (account->usesSmarterMailAPI()) {
+        try {
+            return syncSmarterMailMessages();
+        } catch (const json::exception & ex) {
+            // An unexpected field in one response must not stop the account.
+            throw SyncException("smartermail-invalid-response", ex.what(), true);
+        }
+    }
     if (account->usesMicrosoftGraph()) return syncMicrosoftGraphMessages();
     bool syncAgainImmediately = false;
 
@@ -1096,221 +1099,335 @@ vector<shared_ptr<Folder>> SyncWorker::syncSmarterMailFolders()
     return result;
 }
 
+// The server refused this folder, as opposed to being unreachable or overloaded.
+static bool isSmarterMailFolderProblem(const SyncException & ex) {
+    return ex.key == "smartermail-access-denied" || ex.key == "smartermail-api-failure" ||
+        ex.key == "smartermail-http-400" || ex.key == "smartermail-http-404";
+}
+
 bool SyncWorker::syncSmarterMailMessages()
 {
-    const unsigned int pageSize = 200;
-    const unsigned int maxPages = 100;
+    if (iterationsSinceLaunch == 0) restoreUnlinkedLocalDrafts();
     SmarterMailClient client(account);
-    auto folders = syncSmarterMailFolders();
-    time_t startedAt = time(0);
-    bool performedFullScan = false;
-
-    // Moves without a returned destination UID remain represented by their
-    // original local message, marked with smPendingMove.  Index the handful of
-    // outstanding moves once per pass so a stale source listing cannot create
-    // a second physical message and make an archived card pop back into Inbox.
-    map<string, shared_ptr<Message>> pendingBySource;
-    map<string, vector<shared_ptr<Message>>> pendingByDestinationMessageId;
-    auto pendingMoves = store->findAll<Message>(Query().equal("accountId", account->id())
-        .equal("remoteUID", (double)(UINT32_MAX - 1)));
-    for (auto & pending : pendingMoves) {
-        if (!pending->_data.count("smPendingMove") || !pending->_data["smPendingMove"].is_object()) continue;
-        const auto & move = pending->_data["smPendingMove"];
-        const string sourceFolder = move.value("sourceFolder", "");
-        const uint32_t sourceUid = move.value("sourceUid", 0u);
-        const string destinationFolder = move.value("destinationFolder", "");
-        const string messageId = SmarterMailHeaders::ids(move.value("messageId", ""));
-        if (!sourceFolder.empty() && sourceUid)
-            pendingBySource[sourceFolder + "\n" + to_string(sourceUid)] = pending;
-        if (!destinationFolder.empty() && !messageId.empty())
-            pendingByDestinationMessageId[destinationFolder + "\n" + messageId].push_back(pending);
-    }
-
-    for (auto & folder : folders) {
-        string path = folder->path();
-        const json status = folder->localStatus();
-        const unsigned int previousTotal = status.value("total", 0u);
-        const unsigned int remoteTotal = status.value("remoteTotal", previousTotal);
-        const bool periodicDeepScan = iterationsSinceLaunch > 0 && iterationsSinceLaunch % 30 == 0;
-        const bool fullScan = !status.count("lastSmarterMailScan") ||
-                              remoteTotal < previousTotal ||
-                              remoteTotal > previousTotal + pageSize ||
-                              periodicDeepScan;
-        performedFullScan = performedFullScan || fullScan;
-        set<uint32_t> seen;
-        unsigned int skip = 0;
-        unsigned int total = 0;
-        bool hasTotal = false;
-        unsigned int pageNumber = 0;
-        do {
-            SmarterMailPage page = client.messages(path, skip, pageSize);
-            total = page.totalCount;
-            hasTotal = page.hasTotalCount;
-            for (const auto & remote : page.messages) {
-                uint32_t uid = smUID(remote);
-                if (uid == 0) continue;
-                seen.insert(uid);
-
-                shared_ptr<Message> pending;
-                const string sourceKey = path + "\n" + to_string(uid);
-                auto sourceMatch = pendingBySource.find(sourceKey);
-                if (sourceMatch != pendingBySource.end()) {
-                    const auto & move = sourceMatch->second->_data["smPendingMove"];
-                    const time_t acceptedAt = move.value("acceptedAt", (int64_t)0);
-                    if (MoveResult::sourceMayStillBeStale(acceptedAt, startedAt)) {
-                        logger->info("Deferring stale SmarterMail source UID {} in {} while its move settles", uid, path);
-                        continue;
-                    }
-                    // SmarterMail continued to report the source beyond the grace
-                    // period. Restore the one optimistic local row instead of
-                    // inserting a duplicate, and let the user retry the move.
-                    pending = sourceMatch->second;
-                    const string destinationKey = move.value("destinationFolder", "") + "\n" +
-                        SmarterMailHeaders::ids(move.value("messageId", ""));
-                    pending->_data.erase("smPendingMove");
-                    pending->setRemoteFolder(folder.get());
-                    pending->setClientFolder(folder.get());
-                    pending->setRemoteUID(uid);
-                    pending->setSyncedAt(0);
-                    pendingBySource.erase(sourceMatch);
-                    pendingByDestinationMessageId.erase(destinationKey);
-                    store->save(pending.get());
-                }
-
-                if (!pending) {
-                    const string messageId = MoveResult::messageId(remote);
-                    auto destinationMatch = pendingByDestinationMessageId.find(path + "\n" + messageId);
-                    if (!messageId.empty() && destinationMatch != pendingByDestinationMessageId.end() &&
-                        destinationMatch->second.size() == 1) {
-                        pending = destinationMatch->second.front();
-                        const auto move = pending->_data["smPendingMove"];
-                        pending->_data.erase("smPendingMove");
-                        pending->setRemoteFolder(folder.get());
-                        pending->setClientFolder(folder.get());
-                        pending->setRemoteUID(uid);
-                        pending->setSyncedAt(0);
-                        pendingBySource.erase(move.value("sourceFolder", "") + "\n" +
-                            to_string(move.value("sourceUid", 0u)));
-                        pendingByDestinationMessageId.erase(destinationMatch);
-                        store->save(pending.get());
-                        logger->info("Reconciled SmarterMail move to UID {} in {}", uid, path);
-                    }
-                }
-
-                IMAPMessage * value = smMessage(remote, path);
-                // Header enrichment must not change an existing local identity.
-                auto local = pending ? pending : store->find<Message>(Query().equal("accountId", account->id())
-                    .equal("remoteFolderId", folder->id()).equal("remoteUID", (double)uid));
-                if (local) processor->updateMessage(local.get(), value, *folder, startedAt);
-                else local = processor->insertFallbackToUpdateMessage(value, *folder, startedAt);
-                const auto previousRecipients = smRecipientCount(local.get());
-                fillSmRecipients(local.get(), value->header());
-                const string preview = smString(remote, {"preview", "shortPreview", "previewText", "messagePreview"});
-                if (!preview.empty()) local->setSnippet(preview.substr(0, 400));
-                // The list response is the cheap, server-provided signal that
-                // a full RFC822 body will be needed to retain files and inline
-                // Content-ID images. Older local bodies were synthesized from
-                // text-only detail responses, so mark only attachment-bearing
-                // messages for the bounded repair pass below.
-                const bool hasAttachments = smBool(remote, {"hasAttachments", "hasAttachment"}) ||
-                    (remote.count("attachments") && remote["attachments"].is_array() && !remote["attachments"].empty());
-                local->_data["smHasAttachments"] = hasAttachments;
-                for (const auto & key : {"size", "messageSize"}) {
-                    if (remote.contains(key) && remote[key].is_number() && remote[key].get<int64_t>() > 0) {
-                        local->_data["size"] = remote[key].get<int64_t>();
-                        break;
-                    }
-                }
-                if (!hasAttachments) local->_data["smAttachmentHydratedV1"] = true;
-                local->setSyncedAt(startedAt);
-                store->save(local.get());
-                if (smRecipientCount(local.get()) > previousRecipients) {
-                    processor->indexRecoveredMessageRecipients(local.get());
-                }
-                value->release();
-            }
-            skip += (unsigned int)page.messages.size();
-            pageNumber++;
-            if (page.messages.empty()) break;
-            if (page.messages.size() < pageSize) break;
-            if (!fullScan) break;
-        } while ((!hasTotal || skip < total) && pageNumber < maxPages);
-
-        if (fullScan && ((hasTotal && skip < total) || (!hasTotal && pageNumber == maxPages))) {
-            throw SyncException("smartermail-folder-too-large",
-                "SmarterMail folder scan exceeded the safe 20,000-message limit for " + path + ".", true);
+    // Incremental passes only notice changes that alter a folder's count. Walk
+    // everything periodically to pick up flag changes on older mail.
+    const bool deepScan = iterationsSinceLaunch > 0 && iterationsSinceLaunch % 30 == 0;
+    for (auto & folder : syncSmarterMailFolders()) {
+        try {
+            syncSmarterMailFolder(client, *folder, deepScan);
+        } catch (const SyncException & ex) {
+            if (!isSmarterMailFolderProblem(ex)) throw;
+            logger->warn("SmarterMail could not list {} ({}); continuing with other folders", folder->path(), ex.key);
         }
-
-        if (fullScan) {
-            // Only prune after every page was fetched successfully. Incremental
-            // passes intentionally touch only the newest page.
-            auto locals = store->findAll<Message>(Query().equal("accountId", account->id()).equal("remoteFolderId", folder->id()));
-            for (auto & local : locals) {
-                if (local->remoteUID() <= UINT32_MAX - 5 && !seen.count(local->remoteUID())) {
-                    processor->unlinkMessagesMatchingQuery(Query().equal("id", local->id()), unlinkPhase);
-                }
-            }
-        }
-        json before = folder->localStatus();
-        folder->localStatus()["total"] = hasTotal ? total : (unsigned int)seen.size();
-        folder->localStatus()["lastSmarterMailScan"] = startedAt;
-        folder->localStatus()[LS_BUSY] = false;
-        store->saveFolderStatus(folder.get(), before);
     }
-
-    if (performedFullScan) {
-        unlinkPhase = unlinkPhase == 1 ? 2 : 1;
-        processor->deleteMessagesStillUnlinkedFromPhase(unlinkPhase);
-    }
+    // Every folder has had a chance to claim what the previous pass unlinked.
+    unlinkPhase = unlinkPhase == 1 ? 2 : 1;
+    processor->deleteMessagesStillUnlinkedFromPhase(unlinkPhase);
     iterationsSinceLaunch += 1;
+    hydrateSmarterMailMessages();
+    logger->info("SmarterMail API sync loop complete.");
+    return false;
+}
+
+void SyncWorker::syncSmarterMailFolder(SmarterMailClient & client, Folder & folder, bool deepScan)
+{
+    const unsigned int pageSize = 200;
+    const unsigned int maxPages = 1000;
+    const string path = folder.path();
+    const time_t startedAt = time(0);
+    json before = folder.localStatus();
+    json & status = folder.localStatus();
+    const bool scanEverything = deepScan || !status.count("lastSmarterMailScan") ||
+        status.value("smConfirmScan", false) || status.value("smConfirmUnlink", false);
+    // Some servers count rows they never list, and duplicates can share one local
+    // row. Remember what the last full scan ended with so that a lasting
+    // difference doesn't look like a change on every pass.
+    const int unlisted = status.value("smUnlisted", 0);
+    const int64_t countGap = status.value("smCountGap", (int64_t)0);
+    const auto cachedCount = [&]() {
+        SQLite::Statement cached(store->db(), "SELECT COUNT(DISTINCT remoteUID) FROM Message WHERE accountId = ? "
+            "AND remoteFolderId = ? AND remoteUID BETWEEN 1 AND 4294967290");
+        cached.bind(1, account->id());
+        cached.bind(2, folder.id());
+        cached.executeStep();
+        return (int64_t)cached.getColumn(0).getInt64();
+    };
+
+    set<uint32_t> seen;
+    unsigned int skip = 0, total = 0, settling = 0;
+    bool hasTotal = false, complete = false, countsAgree = false;
+    for (unsigned int pageNumber = 0; pageNumber < maxPages; ++pageNumber) {
+        const SmarterMailPage page = client.messages(path, skip, pageSize);
+        const size_t previouslySeen = seen.size();
+        settling += applySmarterMailRows(page.messages, folder, startedAt, seen);
+        skip += (unsigned int)page.messages.size();
+        hasTotal = page.hasTotalCount;
+        total = hasTotal ? page.totalCount : status.value("remoteTotal", 0u);
+
+        const bool unexpectedlyEmpty = skip == 0 && status.value("remoteTotal", 0u) > 0;
+        complete = !unexpectedlyEmpty && (hasTotal ? skip >= total : page.messages.size() < pageSize);
+        countsAgree = cachedCount() + settling + countGap == (int64_t)total;
+
+        if (complete || page.messages.empty()) break;
+        if (seen.size() == previouslySeen) {
+            logger->warn("SmarterMail repeated a page of {} at offset {}; stopping this scan", path, skip);
+            break;
+        }
+        // The newest mail is applied. Keep reading only while the cache and the
+        // server disagree about how much mail is here.
+        if (!scanEverything && countsAgree) break;
+    }
+
+    if (complete) {
+        // Mail arriving or leaving mid-scan shifts later pages and hides rows.
+        // Only a scan that accounts for every row can prove something is gone.
+        const int shortfall = hasTotal ? (int)total - (int)seen.size() : 0;
+        const bool accounted = shortfall == unlisted;
+        if (accounted) unlinkMissingSmarterMailMessages(folder, startedAt, seen);
+        status["smConfirmScan"] = !accounted;
+        status["smUnlisted"] = shortfall;
+        status["smCountGap"] = (int64_t)total - cachedCount() - settling;
+        status["lastSmarterMailScan"] = startedAt;
+    } else if (countsAgree) {
+        status["lastSmarterMailScan"] = startedAt;
+    }
+    if (complete || countsAgree) releaseExpiredSmarterMailMoves(folder);
+    status["total"] = total;
+    status[LS_BUSY] = false;
+    store->saveFolderStatus(&folder, before);
+}
+
+unsigned int SyncWorker::applySmarterMailRows(const vector<json> & rows, Folder & folder, time_t startedAt,
+                                              set<uint32_t> & seen)
+{
+    // allocated mailcore objects freed when `pool` is removed from the stack
+    AutoreleasePool pool;
+    const string path = folder.path();
+    unsigned int settling = 0;
+    // Moves without a returned destination UID keep their original local row,
+    // described by smPendingMove. Load them after the listing so that a move
+    // accepted during this pass is recognized instead of added a second time.
+    auto pendingMoves = store->findAll<Message>(Query().equal("accountId", account->id())
+        .equal("remoteUID", (double)MoveResult::pendingMoveUID));
+
+    for (const auto & remote : rows) {
+        const uint32_t uid = smUID(remote);
+        if (!MoveResult::isServerUID(uid) || !seen.insert(uid).second) continue;
+
+        auto local = store->find<Message>(Query().equal("accountId", account->id())
+            .equal("remoteFolderId", folder.id()).equal("remoteUID", (double)uid));
+        if (!local) {
+            auto match = find_if(pendingMoves.begin(), pendingMoves.end(), [&](const shared_ptr<Message> & pending) {
+                const auto & move = pending->_data["smPendingMove"];
+                return move.is_object() && move.value("sourceFolder", "") == path && move.value("sourceUid", 0u) == uid;
+            });
+            if (match != pendingMoves.end()) {
+                const time_t acceptedAt = (*match)->_data["smPendingMove"].value("acceptedAt", (int64_t)0);
+                if (MoveResult::sourceMayStillBeStale(acceptedAt, time(0))) {
+                    logger->info("Deferring stale SmarterMail source UID {} in {} while its move settles", uid, path);
+                    ++settling;
+                    continue;
+                }
+                logger->warn("SmarterMail still lists UID {} in {} after accepting its move; restoring it", uid, path);
+            } else {
+                const auto isDestination = [&](const shared_ptr<Message> & pending) {
+                    return pending->remoteFolderId() == folder.id() &&
+                        MoveResult::matches(remote, SmarterMailCompose::identity(*pending));
+                };
+                match = find_if(pendingMoves.begin(), pendingMoves.end(), isDestination);
+                // Identical mail can't be told apart here. List it normally.
+                if (match != pendingMoves.end() && find_if(next(match), pendingMoves.end(), isDestination) != pendingMoves.end()) {
+                    match = pendingMoves.end();
+                }
+            }
+            if (match != pendingMoves.end()) {
+                local = *match;
+                pendingMoves.erase(match);
+                if (!local->refreshMutableState(store) || local->remoteUID() != MoveResult::pendingMoveUID) continue;
+                local->_data.erase("smPendingMove");
+                local->setRemoteFolder(&folder);
+                local->setRemoteUID(uid);
+                // A newer local change owns the visible folder until it is sent.
+                const bool hasLocalChanges = local->syncUnsavedChanges() > 0;
+                if (!hasLocalChanges) {
+                    local->setClientFolder(&folder);
+                    local->setSyncedAt(0);
+                }
+                store->save(local.get());
+                logger->info("Reconciled SmarterMail move to UID {} in {}", uid, path);
+            }
+        }
+        // The user changed this message and the server hasn't heard yet.
+        if (local && local->syncedAt() > startedAt) continue;
+
+        IMAPMessage * value = smMessage(remote, path);
+        value->autorelease();
+        // Header enrichment must not change an existing local identity.
+        if (local) processor->updateMessage(local.get(), value, folder, startedAt);
+        else local = processor->insertFallbackToUpdateMessage(value, folder, startedAt);
+        const json saved = local->_data;
+        const auto previousRecipients = smRecipientCount(local.get());
+        fillSmRecipients(local.get(), value->header());
+        const string preview = smString(remote, {"preview", "shortPreview", "previewText", "messagePreview"});
+        if (!preview.empty()) local->setSnippet(smSnippet(preview));
+        // The list response is the cheap, server-provided signal that
+        // a full RFC822 body will be needed to retain files and inline
+        // Content-ID images. Older local bodies were synthesized from
+        // text-only detail responses, so mark only attachment-bearing
+        // messages for the bounded repair pass below.
+        const bool hasAttachments = smBool(remote, {"hasAttachments", "hasAttachment"}) ||
+            (remote.count("attachments") && remote["attachments"].is_array() && !remote["attachments"].empty());
+        local->_data["smHasAttachments"] = hasAttachments;
+        for (const auto & key : {"size", "messageSize"}) {
+            if (remote.contains(key) && remote[key].is_number() && remote[key].get<int64_t>() > 0) {
+                local->_data["size"] = remote[key].get<int64_t>();
+                break;
+            }
+        }
+        if (!hasAttachments) local->_data["smAttachmentHydratedV1"] = true;
+        // Most rows are unchanged. Rewriting them would republish every listed
+        // message to the app on each pass.
+        if (local->_data != saved) store->save(local.get());
+        if (smRecipientCount(local.get()) > previousRecipients) {
+            processor->indexRecoveredMessageRecipients(local.get());
+        }
+    }
+    return settling;
+}
+
+void SyncWorker::unlinkMissingSmarterMailMessages(Folder & folder, time_t startedAt, const set<uint32_t> & seen)
+{
+    // UID zero is a draft that exists only on this computer. The server never
+    // lists it, so its absence says nothing.
+    SQLite::Statement cached(store->db(), "SELECT id, remoteUID FROM Message WHERE accountId = ? "
+        "AND remoteFolderId = ? AND remoteUID BETWEEN 1 AND 4294967290");
+    cached.bind(1, account->id());
+    cached.bind(2, folder.id());
+    vector<string> missing;
+    size_t count = 0;
+    while (cached.executeStep()) {
+        ++count;
+        if (!seen.count(cached.getColumn(1).getUInt())) missing.push_back(cached.getColumn(0).getString());
+    }
+    cached.reset();
+
+    // A folder can look empty while the server rebuilds its index. Require a
+    // second scan to agree before dropping most of a folder.
+    json & status = folder.localStatus();
+    const bool suspicious = missing.size() > 50 && missing.size() * 2 > count;
+    const bool confirmed = status.value("smConfirmUnlink", false);
+    status["smConfirmUnlink"] = suspicious && !confirmed;
+    if (suspicious && !confirmed) {
+        logger->warn("SmarterMail no longer lists {} of {} messages in {}; checking again before removing them",
+            missing.size(), count, folder.path());
+        return;
+    }
+
+    vector<string> unlink;
+    for (const auto & message : store->findLargeSet<Message>("id", missing)) {
+        // Moved or changed here since the scan began; the next one will decide.
+        if (message->remoteFolderId() != folder.id() || message->syncedAt() > startedAt) continue;
+        unlink.push_back(message->id());
+    }
+    for (auto chunk : MailUtils::chunksOfVector(unlink, 200)) {
+        processor->unlinkMessagesMatchingQuery(Query().equal("id", chunk), unlinkPhase);
+    }
+}
+
+void SyncWorker::releaseExpiredSmarterMailMoves(Folder & folder)
+{
+    auto pendingMoves = store->findAll<Message>(Query().equal("accountId", account->id())
+        .equal("remoteFolderId", folder.id()).equal("remoteUID", (double)MoveResult::pendingMoveUID));
+    for (auto & pending : pendingMoves) {
+        const auto & move = pending->_data["smPendingMove"];
+        const time_t acceptedAt = move.is_object() ? move.value("acceptedAt", (int64_t)0) : 0;
+        if (pending->syncUnsavedChanges() > 0 || time(0) - acceptedAt < MoveResult::pendingMoveExpirySeconds) continue;
+        logger->info("Releasing SmarterMail move stand-in {} in {}", pending->id(), folder.path());
+        pending->_data.erase("smPendingMove");
+        pending->setRemoteUID(UINT32_MAX - unlinkPhase);
+        store->save(pending.get());
+    }
+}
+
+void SyncWorker::restoreUnlinkedLocalDrafts()
+{
+    // Versions through 1.23.116 unlinked drafts that had never been uploaded and
+    // deleted them on a later scan. Reclaim any that are still waiting.
+    for (auto & draft : store->findAll<Message>(Query().equal("accountId", account->id()).equal("draft", 1))) {
+        if (draft->remoteUID() == 0 || MoveResult::isServerUID(draft->remoteUID())) continue;
+        if (draft->id() != MailUtils::idForDraftHeaderMessageId(account->id(), draft->headerMessageId())) continue;
+        logger->info("Restoring local draft {}", draft->id());
+        draft->setRemoteUID(0);
+        store->save(draft.get());
+    }
+}
+
+void SyncWorker::hydrateSmarterMailMessages()
+{
     // A small, serial background budget fills unopened messages without putting
     // body requests on the interactive worker or fetching an entire mailbox.
-    // Attempt timestamps persist across restarts and prevent one bad item from
-    // starving older mail. Stop the batch on server/transport errors.
+    // Attempts persist across restarts, and each one doubles the wait before the
+    // next, so messages that can't be completed don't starve older mail. Stop
+    // the batch on server/transport errors.
     SQLite::Statement pending(store->db(),
         "SELECT Message.* FROM Message WHERE accountId = ? AND remoteUID > 0 AND remoteUID < 4294967291 "
         "AND (COALESCE(json_extract(data, '$.smThreadHydratedV2'), 0) = 0 "
         "OR (COALESCE(json_extract(data, '$.smHasAttachments'), 0) = 1 "
         "AND COALESCE(json_extract(data, '$.smAttachmentHydratedV1'), 0) = 0)) "
-        "AND COALESCE(json_extract(data, '$.smHydrateAttempt'), 0) < ? "
+        "AND COALESCE(json_extract(data, '$.smHydrateAttempt'), 0) < "
+        "? - (900 << MIN(COALESCE(json_extract(data, '$.smHydrateTries'), 0), 12)) "
         "ORDER BY date DESC, COALESCE(json_extract(data, '$.smHydrateAttempt'), 0) LIMIT 3");
     pending.bind(1, account->id());
-    pending.bind(2, (double)(time(0) - 900));
+    pending.bind(2, (double)time(0));
     vector<shared_ptr<Message>> hydrate;
     while (pending.executeStep()) hydrate.push_back(make_shared<Message>(pending));
+    pending.reset();
     const auto hydrationStart = chrono::steady_clock::now();
     for (auto & message : hydrate) {
         if (chrono::steady_clock::now() - hydrationStart > chrono::seconds(5)) break;
+        if (!message->refreshMutableState(store)) continue;
         message->_data["smHydrateAttempt"] = time(0);
+        message->_data["smHydrateTries"] = message->_data.value("smHydrateTries", 0) + 1;
         store->save(message.get());
         try {
             syncSmarterMailMessageBody(message.get(), true);
-        } catch (const SyncException &) {
-            logger->warn("Pausing SmarterMail background hydration after a request failure");
+        } catch (const SyncException & ex) {
+            logger->warn("Pausing SmarterMail background hydration after a request failure ({})", ex.key);
             break;
         }
     }
-    logger->info("SmarterMail API sync loop complete.");
-    return false;
 }
 
 void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
 {
-    if (message->remoteUID() == 0 || message->remoteUID() > UINT32_MAX - 5) return;
-    string path = message->remoteFolder().value("path", "");
-    if (path.empty()) return;
+    const string path = message->remoteFolder().value("path", "");
+    if (message->remoteUID() == 0 || path.empty()) return;
     SmarterMailClient client(account);
+    uint32_t uid = message->remoteUID();
+    if (!MoveResult::isServerUID(uid)) {
+        // Opened right after it was moved. The sync worker records the new UID;
+        // this request only needs to know it.
+        uid = client.findMovedMessageUIDs(path, {SmarterMailCompose::identity(*message)}).front();
+        if (!uid) return;
+    }
+    // Requests below can take seconds, and the user may read, move or delete the
+    // message meanwhile. Save what was downloaded without undoing that.
+    const auto keepNewerChanges = [&]() {
+        if (!message->refreshMutableState(store))
+            throw SyncException("smartermail-message-removed", "The message was removed while it was loading.", true);
+    };
     const auto startedAt = chrono::steady_clock::now();
     // Persist the attempt before fetching so malformed cached HTML has a
     // bounded retry cadence even when the provider request fails.
+    keepNewerChanges();
     message->_data["smHtmlRepairAttempt"] = time(0);
     store->save(message);
-    SmarterMailMessageBody body = client.messageBody(path, message->remoteUID());
+    SmarterMailMessageBody body = client.messageBody(path, uid);
     string fetchedRecipientHeaders;
     bool requestedRawMime = false;
     auto loadRawMime = [&]() {
         requestedRawMime = true;
-        string raw = client.rawMessage(path, message->remoteUID());
+        string raw = client.rawMessage(path, uid);
         if (fetchedRecipientHeaders.empty()) fetchedRecipientHeaders = SmarterMailHeaders::recipientMime(raw);
         return raw;
     };
@@ -1320,6 +1437,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
     if (SmarterMailRawMessage::hasBlockedRemoteImages(body.mime)) {
         // Persist before the recovery request so a failed read cannot cause
         // repeated downloads every time the conversation is opened.
+        keepNewerChanges();
         message->_data["smImageRepairAttempt"] = time(0);
         store->save(message);
         try {
@@ -1357,7 +1475,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         // renderer yields only its final delimiter. Image recovery must not
         // discard the readable structured body or its conversation headers.
         logger->warn("SmarterMail original MIME could not render for UID {}; keeping structured body",
-            message->remoteUID());
+            uid);
         body.mime = body.structuredMime;
         usedRawMime = false;
         parsedBody = parseAndStore(body.mime);
@@ -1377,10 +1495,11 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         }
     }
     if (!bodyStored) {
+        keepNewerChanges();
         message->_data["smAttachmentHydratedV1"] = false;
         store->save(message);
         logger->warn("SmarterMail invalid body response for UID {}: {}",
-            message->remoteUID(), body.responseShape);
+            uid, body.responseShape);
         throw SyncException("smartermail-invalid-body", "SmarterMail returned an invalid message body.", true);
     }
     if (hasAttachments && !body.attachments.empty()) {
@@ -1395,7 +1514,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         for (size_t index = 0; index < attachmentCount; ++index) {
             const auto & descriptor = body.attachments[index];
             try {
-                const string bytes = client.attachmentBytes(descriptor, path, message->remoteUID(), index);
+                const string bytes = client.attachmentBytes(descriptor, path, uid, index);
                 totalBytes += bytes.size();
                 if (totalBytes > 100ULL * 1024 * 1024) {
                     allAttachmentsLoaded = false;
@@ -1453,7 +1572,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
             } catch (SyncException & ex) {
                 allAttachmentsLoaded = false;
                 logger->warn("SmarterMail attachment {} unavailable for UID {}: {}",
-                    index, message->remoteUID(), ex.toJSON().dump());
+                    index, uid, ex.toJSON().dump());
             }
         }
         if (!files.empty()) {
@@ -1464,6 +1583,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
                     logger->info("SmarterMail attachment file {} already exists", file.id());
                 }
             }
+            keepNewerChanges();
             message->setFiles(files);
             store->save(message);
             transaction.commit();
@@ -1486,14 +1606,14 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
                     usedRawMime = true;
                 } else {
                     logger->warn("SmarterMail attachment MIME was malformed for UID {}; keeping structured body",
-                        message->remoteUID());
+                        uid);
                 }
             }
         } catch (SyncException & ex) {
             // Keep the successfully stored body and leave the hydration marker
             // unset so a later bounded pass may recover the attachment parts.
             logger->warn("SmarterMail attachment MIME unavailable for UID {}; keeping structured body: {}",
-                message->remoteUID(), ex.toJSON().dump());
+                uid, ex.toJSON().dump());
         }
     }
     auto header = parser->header();
@@ -1560,9 +1680,10 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
             loadRawMime();
             fillSmRecipients(message, fetchedRecipientHeaders);
         } catch (const SyncException &) {
-            logger->warn("SmarterMail recipient headers unavailable for UID {}", message->remoteUID());
+            logger->warn("SmarterMail recipient headers unavailable for UID {}", uid);
         }
     }
+    keepNewerChanges();
     processor->repairSmarterMailThread(message, header, parentId);
     message->_data["smHydratedV1"] = background || !missingHeaders;
     message->_data["smAttachmentHydratedV1"] = attachmentMimeLoaded;
@@ -1573,7 +1694,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
         (!header->isMessageIDAutoGenerated() && (subject.find("re:") != 0 ||
             (header->references() && header->references()->count() > 0)));
     logger->info("SmarterMail thread recovery UID {}: references={}, parent-pointer={}, complete={}",
-        message->remoteUID(), header->references() ? header->references()->count() : 0,
+        uid, header->references() ? header->references()->count() : 0,
         !parentId.empty(), message->_data["smThreadHydratedV2"].get<bool>());
     store->save(message);
     if (smRecipientCount(message) > previousRecipients) {
@@ -1582,7 +1703,7 @@ void SyncWorker::syncSmarterMailMessageBody(Message * message, bool background)
     const auto elapsed = chrono::duration_cast<chrono::milliseconds>(
         chrono::steady_clock::now() - startedAt).count();
     logger->info("Loaded SmarterMail message body for UID {} in {} ms",
-                 message->remoteUID(), elapsed);
+                 uid, elapsed);
 }
 
 vector<shared_ptr<Folder>> SyncWorker::syncFoldersAndLabels()

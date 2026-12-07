@@ -67,6 +67,12 @@ public:
     void captureSnapshot();
 
     bool isDeletionPlaceholder();
+
+    // Adopts the saved row's folder, flag and identity state, keeping content
+    // changes made to this copy. Call before saving a copy that was held across
+    // a network request, so it can't undo something the user did meanwhile.
+    // Returns false if the row no longer exists.
+    bool refreshMutableState(MailStore * store);
     bool isHiddenReminder();
 
     bool inAllMail();

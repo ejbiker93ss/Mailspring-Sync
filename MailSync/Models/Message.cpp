@@ -176,6 +176,18 @@ bool Message::supportsMetadata() {
     return true;
 }
 
+bool Message::refreshMutableState(MailStore * store) {
+    auto current = store->find<Message>(Query().equal("id", id()));
+    if (!current) return false;
+    for (const char * key : {"v", "_sa", "_suc", "unread", "starred", "draft", "labels", "folder",
+                             "remoteFolder", "remoteUID", "smPendingMove", "threadId", "metadata"}) {
+        if (current->_data.count(key)) _data[key] = current->_data[key];
+        else _data.erase(key);
+    }
+    _lastSnapshot = current->getSnapshot();
+    return true;
+}
+
 bool Message::isDeletionPlaceholder() {
     return id().substr(0, 8) == "deleted-";
 }

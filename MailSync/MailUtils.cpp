@@ -18,6 +18,7 @@
 #include "Label.hpp"
 #include "Account.hpp"
 #include "Query.hpp"
+#include <random>
 
 #if defined(_MSC_VER)
 #include <direct.h>
@@ -58,7 +59,6 @@ static vector<string> unworthyPrefixes = {
     "catch-all"
 };
 
-static bool calledsrand = false;
 
 bool create_directory(string dir) {
     int c = 0;
@@ -581,14 +581,13 @@ string MailUtils::idRandomlyGenerated() {
     static string charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890";
     string result;
     result.resize(40);
-    
-    if (!calledsrand) {
-        srand((unsigned int)time(0));
-        calledsrand = true;
-    }
-    for (int i = 0; i < 40; i++) {
-        result[i] = charset[rand() % charset.length()];
-    }
+
+    // Do not use rand() here. The Windows CRT keeps its state per thread, so a
+    // single srand() left every other thread replaying the same default sequence
+    // after each launch, and the repeated IDs collided with saved rows.
+    random_device random;
+    uniform_int_distribution<size_t> index(0, charset.length() - 1);
+    for (char & c : result) c = charset[index(random)];
     return result;
 }
 

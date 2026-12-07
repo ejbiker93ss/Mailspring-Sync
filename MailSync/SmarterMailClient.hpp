@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "MoveResult.hpp"
 
 class Account;
 
@@ -45,9 +46,13 @@ public:
     void validate();
     nlohmann::json taskOperation(const nlohmann::json & request);
     std::vector<nlohmann::json> folders();
-    SmarterMailPage messages(const std::string & folder, unsigned int skip, unsigned int take);
-    uint32_t findMovedMessageUID(const std::string & folder, const std::string & subject,
-                                 const std::string & messageId);
+    SmarterMailPage messages(const std::string & folder, unsigned int skip, unsigned int take,
+                             const std::string & search = "");
+    // Looks up the UIDs the server assigned to moved messages, in order. Zero
+    // means no single row could be identified. Briefly retries while the
+    // destination folder's index catches up with an accepted move.
+    std::vector<uint32_t> findMovedMessageUIDs(const std::string & folder,
+                                               const std::vector<MoveResult::Identity> & identities);
     SmarterMailMessageBody messageBody(const std::string & folder, uint32_t uid);
     std::string rawMessage(const std::string & folder, uint32_t uid);
     std::string attachmentBytes(const nlohmann::json & attachment,
@@ -62,7 +67,7 @@ public:
     void setFlagged(const std::string & folder, const std::vector<uint32_t> & uids, bool flagged);
     nlohmann::json move(const std::string & folder, const std::vector<uint32_t> & uids,
                         const std::string & destinationFolder);
-    void remove(const std::string & folder, const std::vector<uint32_t> & uids, bool moveToDeleted = true);
+    nlohmann::json remove(const std::string & folder, const std::vector<uint32_t> & uids, bool moveToDeleted = true);
     void createFolder(const std::string & path);
     void renameFolder(const std::string & oldPath, const std::string & newPath);
     void deleteFolder(const std::string & path);
@@ -100,7 +105,11 @@ private:
     std::string baseUrl;
     long requestTimeout = 60;
 
-    void authenticate(bool force = false);
+    std::string accessToken();
+    void authenticate();
+    // Runs a request with the cached token, signing in again once if the server
+    // rejects it. Another worker may already have replaced the rejected token.
+    template<typename Request> auto withToken(Request request);
     nlohmann::json requestJSON(const std::string & path, const std::string & method = "GET",
                                const nlohmann::json & payload = nullptr, bool submittingMessage = false);
     std::string requestText(const std::string & path, const nlohmann::json & payload);

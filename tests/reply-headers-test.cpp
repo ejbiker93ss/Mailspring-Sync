@@ -34,10 +34,11 @@ int main() {
     assert(native["replyFromFolder"] == "INBOX" && native["replyOwner"] == "me@example.invalid");
     assert(native["actions"]["Replied"] == true && native["isReply"] == true);
     assert(native["messagePlainText"] == "reply body" && native["messageHTML"] == "");
-    bool missingParentRejected = false;
-    try { SmarterMailCompose::payload(draft, "me@example.invalid", "reply", true, nullptr); }
-    catch (const SyncException &) { missingParentRejected = true; }
-    assert(missingParentRejected);
+    // A reply whose original is gone still sends, threaded by its own headers.
+    auto unlinked = SmarterMailCompose::payload(draft, "me@example.invalid", "reply", true, nullptr);
+    SmarterMailCompose::applyThreadingHeaders(unlinked, draft, store);
+    assert(!unlinked.count("replyUid") && !unlinked.count("isReply") && unlinked["messagePlainText"] == "reply");
+    assert(unlinked["inReplyTo"] == "<Ticket.CASE@HelpDesk>" && unlinked["references"] == "<Ticket.CASE@HelpDesk>");
     for (const char * key : {"headers", "messageId", "Message-ID", "inReplyTo", "references", "In-Reply-To", "References"}) assert(!native.count(key));
     assert(SmarterMailHeaders::ids("&lt;Ticket.CASE@HelpDesk&gt;") == "<Ticket.CASE@HelpDesk> ");
     const auto guid = SmarterMailCompose::guid();
@@ -108,10 +109,11 @@ int main() {
     auto pendingDraftData = forwardData;
     pendingDraftData["replyToMessageId"] = pendingMove.id();
     Message pendingDraft(pendingDraftData);
-    auto lookup = [&](const std::string & destination, const std::string & subject, const std::string & mid) {
-        assert(destination == "Archive" && subject == "Ticket" && mid == "<forward-parent@example.invalid> ");
+    auto lookup = [&](const std::string & destination, const MoveResult::Identity & identity) {
+        const auto mid = identity.messageId;
+        assert(destination == "Archive" && identity.subject == "Ticket" && mid == "<forward-parent@example.invalid> ");
         return MoveResult::movedMessageUID({{{"uid", 2143}, {"subject", "Ticket"}},
-                                           {{"uid", 2144}, {"subject", "Ticket"}}}, subject, mid,
+                                           {{"uid", 2144}, {"subject", "Ticket"}}}, identity,
             [&](uint32_t uid) { return uid == 2143 ? mid : std::string("<different@example.invalid> "); });
     };
     auto movedParent = SmarterMailCompose::resolveParent(store, pendingDraft, lookup);
@@ -134,6 +136,11 @@ int main() {
     duplicateData["v"] = 0;
     Message duplicate(duplicateData); store.save(&duplicate);
     assert(!SmarterMailCompose::resolveParent(store, staleForward));
+    // Either copy threads a reply correctly, so duplicates must not block one.
+    Message staleReply(forwardData);
+    staleReply._data.erase("fwdMsgId");
+    staleReply._data["rthMsgId"] = "forward-parent@example.invalid";
+    assert(SmarterMailCompose::resolveParent(store, staleReply)->id() == physical.id());
     const std::string quotedForward = "<p>Forwarded message</p><blockquote>Original body</blockquote>";
     auto standalone = SmarterMailCompose::payload(staleForward, "me@example.invalid", quotedForward, false, nullptr);
     assert(standalone["to"] == "reports@example.invalid" && standalone["messageHTML"] == quotedForward);

@@ -12,6 +12,7 @@
 #ifndef SyncWorker_hpp
 #define SyncWorker_hpp
 
+#include <set>
 #include <stdio.h>
 
 #include <atomic>
@@ -27,6 +28,8 @@
 #include "Folder.hpp"
 
 using namespace mailcore;
+
+class SmarterMailClient;
 
 class SyncWorker {
     IMAPSession session;
@@ -77,6 +80,13 @@ private:
     void syncMicrosoftGraphMessageBody(Message * message);
     vector<shared_ptr<Folder>> syncSmarterMailFolders();
     bool syncSmarterMailMessages();
+    void syncSmarterMailFolder(SmarterMailClient & client, Folder & folder, bool deepScan);
+    // Returns how many rows were left alone because their move is still settling.
+    unsigned int applySmarterMailRows(const vector<json> & rows, Folder & folder, time_t startedAt, set<uint32_t> & seen);
+    void unlinkMissingSmarterMailMessages(Folder & folder, time_t startedAt, const set<uint32_t> & seen);
+    void releaseExpiredSmarterMailMoves(Folder & folder);
+    void restoreUnlinkedLocalDrafts();
+    void hydrateSmarterMailMessages();
     void syncSmarterMailMessageBody(Message * message, bool background = false);
     
     void ensureRootSummerMailFolder(vector<string> containerFolderComponents, Array * remoteFolders);

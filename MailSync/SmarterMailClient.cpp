@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <regex>
+#include <thread>
 
 #include "Account.hpp"
 #include "MailUtils.hpp"
@@ -25,7 +28,11 @@ map<string, string> clientIds;
 string normalizedBase(string value) {
     while (!value.empty() && value.back() == '/') value.pop_back();
     if (value.find("://") == string::npos) value = "https://" + value;
-    if (value.rfind("https://", 0) != 0) {
+    // The native integration tests use a local HTTP server with fixture credentials.
+    const char * testHTTP = getenv("SUMMERMAIL_TEST_SMARTERMAIL_HTTP");
+    static const regex loopback(R"(http://127\.0\.0\.1:\d+(/api/v1)?)");
+    if (value.rfind("https://", 0) != 0 &&
+        !(testHTTP && string(testHTTP) == "1" && regex_match(value, loopback))) {
         throw SyncException("smartermail-insecure-server", "SmarterMail API connections require HTTPS.", false);
     }
     const string suffix = "/api/v1";
@@ -42,17 +49,66 @@ SyncException unconfirmedSend() {
         "SmarterMail did not confirm delivery. Check Sent before trying again.", false);
 }
 
+bool isCurlError(const SyncException & ex, initializer_list<CURLcode> codes) {
+    return any_of(codes.begin(), codes.end(), [&](CURLcode code) { return ex.key == curl_easy_strerror(code); });
+}
+
+// The request never reached the server, so repeating it cannot act twice.
+bool neverConnected(const SyncException & ex) {
+    return isCurlError(ex, {CURLE_COULDNT_RESOLVE_PROXY, CURLE_COULDNT_RESOLVE_HOST,
+        CURLE_COULDNT_CONNECT, CURLE_SSL_CONNECT_ERROR});
+}
+
+// Requests that leave the mailbox in the same state however often they run.
+bool isRepeatable(const string & url, const string & method) {
+    if (method == "GET") return true;
+    const auto endsWith = [&](const string & suffix) {
+        return url.size() >= suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    for (const char * path : {"/mail/messages", "/mail/message", "/mail/messages-patch",
+            "/mail/messages-flag-patch", "/contacts/contacts-all", "/calendars/events-all2", "/tasks/tasks-all"}) {
+        if (endsWith(path)) return true;
+    }
+    return false;
+}
+
+bool isAccessDenied(const SyncException & ex) {
+    return ex.key == "smartermail-http-401" || ex.key == "smartermail-http-403";
+}
+
+// Rides out brief gateway restarts and dropped connections. Timeouts are not
+// repeated here: they already waited a full minute.
+HTTPResponse performWithRetry(const string & url, const string & method, const string & token,
+                              const string & body, long timeout) {
+    const bool repeatable = isRepeatable(url, method);
+    for (int attempt = 0; ; ++attempt) {
+        const bool lastAttempt = attempt == 2;
+        CURL * request = CreateJSONRequest(url, method, token.empty() ? "" : "Bearer " + token,
+            body.empty() ? nullptr : body.c_str());
+        curl_easy_setopt(request, CURLOPT_TIMEOUT, timeout);
+        try {
+            const auto response = PerformRequestWithStatus(request);
+            const bool busy = response.status == 429 || (response.status >= 502 && response.status <= 504);
+            if (!busy || !repeatable || lastAttempt) return response;
+        } catch (const SyncException & ex) {
+            const bool dropped = isCurlError(ex, {CURLE_GOT_NOTHING, CURLE_SEND_ERROR, CURLE_RECV_ERROR});
+            if (lastAttempt || !(neverConnected(ex) || (dropped && repeatable))) throw;
+        }
+        this_thread::sleep_for(chrono::milliseconds(attempt == 0 ? 400 : 1200));
+    }
+}
+
 json performJSON(const string & url, const string & method, const string & token, const json & payload,
                  long timeout, bool submittingMessage = false) {
-    string serialized = payload.is_null() ? "" : payload.dump();
-    CURL * request = CreateJSONRequest(
-        url, method, token.empty() ? "" : "Bearer " + token,
-        serialized.empty() ? nullptr : serialized.c_str());
-    curl_easy_setopt(request, CURLOPT_TIMEOUT, timeout);
+    const string serialized = payload.is_null() ? "" : payload.dump();
     HTTPResponse response;
     try {
-        response = PerformRequestWithStatus(request);
-    } catch (SyncException &) {
+        response = performWithRetry(url, method, token, serialized, timeout);
+    } catch (SyncException & ex) {
+        if (submittingMessage && neverConnected(ex)) {
+            throw SyncException("smartermail-send-offline",
+                "SummerMail could not reach the SmarterMail server. No email was sent.", false);
+        }
         // The connection can fail after the server accepted the message.
         if (submittingMessage) throw unconfirmedSend();
         throw;
@@ -64,8 +120,12 @@ json performJSON(const string & url, const string & method, const string & token
         throw SyncException("smartermail-http-" + to_string(response.status),
             url + " returned HTTP " + to_string(response.status), response.status != 401 && response.status != 403);
     }
+    if (submittingMessage && response.status == 204) return {{"success", true}};
     try { return json::parse(response.body); }
-    catch (json::exception &) { return {{"text", response.body}}; }
+    catch (json::exception &) {
+        if (submittingMessage) throw unconfirmedSend();
+        return {{"text", response.body}};
+    }
 }
 
 string tokenFor(const string & accountId) {
@@ -216,8 +276,32 @@ void SmarterMailClient::requireSuccess(const json & response, const string & ope
     }
 }
 
-void SmarterMailClient::authenticate(bool force) {
-    if (!force && !tokenFor(account->id()).empty()) return;
+string SmarterMailClient::accessToken() {
+    if (tokenFor(account->id()).empty()) authenticate();
+    return tokenFor(account->id());
+}
+
+template<typename Request>
+auto SmarterMailClient::withToken(Request request) {
+    const string token = accessToken();
+    try {
+        return request(token);
+    } catch (const SyncException & first) {
+        if (!isAccessDenied(first)) throw;
+    }
+    // Tokens are process-local and can expire at any point.
+    if (tokenFor(account->id()) == token) authenticate();
+    try {
+        return request(accessToken());
+    } catch (const SyncException & second) {
+        if (!isAccessDenied(second)) throw;
+        // Sign-in just succeeded, so the password is good. The server is refusing
+        // this one resource, which must not stop the account's sync engine.
+        throw SyncException("smartermail-access-denied", second.debuginfo, true);
+    }
+}
+
+void SmarterMailClient::authenticate() {
     json payload = {
         {"username", account->IMAPUsername().empty() ? account->emailAddress() : account->IMAPUsername()},
         {"password", account->IMAPPassword()},
@@ -225,45 +309,38 @@ void SmarterMailClient::authenticate(bool force) {
         {"clientId", clientIdFor(account->id())}
     };
     json response = performJSON(baseUrl + "/auth/authenticate-user", "POST", "", payload, requestTimeout);
+    if (!response.is_object() || response.count("text")) {
+        // A proxy or maintenance page, which says nothing about the password.
+        throw SyncException("smartermail-invalid-response", "SmarterMail returned an unrecognized sign-in response.", true);
+    }
     requireSuccess(response, "Authentication");
-    string accessToken = response.value("accessToken", "");
-    if (accessToken.empty()) {
+    const string token = response.count("accessToken") && response["accessToken"].is_string()
+        ? response["accessToken"].get<string>() : "";
+    if (token.empty()) {
         if (response.value("requiresTwoFactorAuth", false)) {
             throw SyncException("smartermail-two-factor-required",
                 "This SmarterMail account requires a two-factor code. Sign in to SmarterMail and use an app password for SummerMail.", false);
         }
         throw SyncException("smartermail-authentication-failed", "SmarterMail did not return an access token.", false);
     }
-    saveToken(account->id(), accessToken);
+    saveToken(account->id(), token);
 }
 
 json SmarterMailClient::requestJSON(const string & path, const string & method, const json & payload,
                                    bool submittingMessage) {
-    authenticate();
-    auto run = [&]() {
-        auto timeout = submittingMessage ? composeRequestTimeout : requestTimeout;
-        json response = performJSON(baseUrl + path, method, tokenFor(account->id()), payload,
-                                    timeout, submittingMessage);
+    return withToken([&](const string & token) {
+        const auto timeout = submittingMessage ? composeRequestTimeout : requestTimeout;
+        json response = performJSON(baseUrl + path, method, token, payload, timeout, submittingMessage);
         requireSuccess(response, path);
         return response;
-    };
-    try {
-        return run();
-    } catch (SyncException & first) {
-        if (first.key != "smartermail-http-401") throw;
-        // Tokens are process-local and can expire at any point. Re-authenticate once;
-        // a repeated transport or API failure is allowed to propagate to the worker.
-        authenticate(true);
-        return run();
-    }
+    });
 }
 
 string SmarterMailClient::requestText(const string & path, const json & payload) {
-    authenticate();
-    auto run = [&]() {
+    return withToken([&](const string & token) {
         string serialized = payload.dump();
         CURL * request = CreateJSONRequest(
-            baseUrl + path, "POST", "Bearer " + tokenFor(account->id()), serialized.c_str());
+            baseUrl + path, "POST", "Bearer " + token, serialized.c_str());
         curl_easy_setopt(request, CURLOPT_TIMEOUT, requestTimeout);
         HTTPResponse response = PerformRequestWithStatus(request);
         if (response.status < 200 || response.status > 209) {
@@ -271,13 +348,7 @@ string SmarterMailClient::requestText(const string & path, const json & payload)
                 path + " returned HTTP " + to_string(response.status), response.status != 401 && response.status != 403);
         }
         return response.body;
-    };
-    try { return run(); }
-    catch (SyncException & first) {
-        if (first.toJSON().dump().find("smartermail-http-401") == string::npos) throw;
-        authenticate(true);
-        return run();
-    }
+    });
 }
 
 void SmarterMailClient::validate() {
@@ -287,20 +358,30 @@ void SmarterMailClient::validate() {
 
 vector<json> SmarterMailClient::folders() {
     json response = requestJSON("/folders/list-email-folders");
+    if (!response.count("folderList") && !response.count("folders")) {
+        throw SyncException("smartermail-invalid-listing", "SmarterMail returned an unrecognized folder list.", true);
+    }
     json tree = response.count("folderList") ? response["folderList"] : response.value("folders", json::array());
     vector<json> result;
     flattenFolders(tree, "", result);
     return result;
 }
 
-SmarterMailPage SmarterMailClient::messages(const string & folder, unsigned int skip, unsigned int take) {
-    json response = requestJSON("/mail/messages", "POST", {
+SmarterMailPage SmarterMailClient::messages(const string & folder, unsigned int skip, unsigned int take,
+                                            const string & search) {
+    json payload = {
         {"ownerEmailAddress", account->emailAddress()}, {"folder", folder},
         {"skip", skip}, {"take", take}, {"selectedIds", json::array()},
         {"sortField", "internalDate"}, {"sortDirection", "desc"},
         {"sortType", "internalDate"}, {"previewLength", 200}
-    });
+    };
+    if (!search.empty()) payload["search"] = search;
+    const json response = requestJSON("/mail/messages", "POST", payload);
     SmarterMailPage page;
+    bool listed = false;
+    for (const char * key : {"results", "Results", "messages"}) {
+        listed = listed || (response.count(key) && response[key].is_array());
+    }
     page.messages = arrayValue(response, {"results", "Results", "messages"});
     for (const char * key : {"totalCount", "TotalCount", "totalMessages"}) {
         if (!response.count(key) || !response[key].is_number()) continue;
@@ -308,19 +389,43 @@ SmarterMailPage SmarterMailClient::messages(const string & folder, unsigned int 
         page.hasTotalCount = true;
         break;
     }
+    if (!listed) {
+        // A proxy error page can arrive with HTTP 200. Never read it as an empty folder.
+        throw SyncException("smartermail-invalid-listing", "SmarterMail returned an unrecognized message list.", true);
+    }
     return page;
 }
 
-uint32_t SmarterMailClient::findMovedMessageUID(const string & folder, const string & subject,
-                                               const string & messageId) {
-    constexpr unsigned int recentPageSize = 50;
-    return MoveResult::movedMessageUID(messages(folder, 0, recentPageSize).messages, subject, messageId,
-        [&](uint32_t uid) {
-            auto detail = messageBody(folder, uid);
-            auto mid = MoveResult::messageId({{"header", std::move(detail.mime)}});
-            if (!mid.empty()) return mid;
-            return MoveResult::messageId({{"header", std::move(detail.structuredMime)}});
-        });
+vector<uint32_t> SmarterMailClient::findMovedMessageUIDs(const string & folder,
+                                                        const vector<MoveResult::Identity> & identities) {
+    const unsigned int take = identities.size() > 1 ? 200 : 50;
+    const auto readMessageId = [&](uint32_t uid) {
+        auto detail = messageBody(folder, uid);
+        auto mid = MoveResult::messageId({{"header", std::move(detail.mime)}});
+        if (!mid.empty()) return mid;
+        return MoveResult::messageId({{"header", std::move(detail.structuredMime)}});
+    };
+    vector<uint32_t> found(identities.size(), 0);
+    for (const int delay : {0, 150, 300, 600}) {
+        if (delay) this_thread::sleep_for(chrono::milliseconds(delay));
+        const auto recent = messages(folder, 0, take).messages;
+        const time_t oldest = recent.size() < take ? 0 : MoveResult::rowDate(recent.back());
+        size_t searches = 0;
+        for (size_t i = 0; i < identities.size(); ++i) {
+            if (found[i]) continue;
+            const auto & identity = identities[i];
+            found[i] = MoveResult::movedMessageUID(recent, identity, readMessageId);
+            // Listings sort by the original date, so older mail lands below the
+            // first page however recently it was moved.
+            const bool belowPage = oldest && (!identity.date || identity.date <= oldest);
+            if (!found[i] && belowPage && !identity.subject.empty() && searches++ < 5) {
+                found[i] = MoveResult::movedMessageUID(messages(folder, 0, 50, identity.subject).messages,
+                    identity, readMessageId);
+            }
+        }
+        if (find(found.begin(), found.end(), 0u) == found.end()) break;
+    }
+    return found;
 }
 
 string SmarterMailClient::inlineAttachmentBytes(const string & relativeUrl) {
@@ -333,9 +438,8 @@ string SmarterMailClient::inlineAttachmentBytes(const string & relativeUrl) {
         throw SyncException("smartermail-inline-attachment-url", "SmarterMail server URL is invalid.", true);
     }
     const string url = baseUrl.substr(0, baseUrl.size() - suffix.size()) + decodedUrl;
-    authenticate();
-    auto run = [&]() {
-        CURL * request = CreateJSONRequest(url, "GET", "Bearer " + tokenFor(account->id()));
+    return withToken([&](const string & token) {
+        CURL * request = CreateJSONRequest(url, "GET", "Bearer " + token);
         curl_easy_setopt(request, CURLOPT_TIMEOUT, 15L);
         curl_easy_setopt(request, CURLOPT_MAXFILESIZE, 10L * 1024L * 1024L);
         HTTPResponse response = PerformRequestWithStatus(request);
@@ -347,13 +451,7 @@ string SmarterMailClient::inlineAttachmentBytes(const string & relativeUrl) {
             throw SyncException("smartermail-inline-attachment-size", "SmarterMail inline attachment is empty or too large.", true);
         }
         return response.body;
-    };
-    try { return run(); }
-    catch (SyncException & first) {
-        if (first.toJSON().dump().find("smartermail-http-401") == string::npos) throw;
-        authenticate(true);
-        return run();
-    }
+    });
 }
 
 string SmarterMailClient::materializeInlineImageUrls(const string & html) {
@@ -397,15 +495,17 @@ string SmarterMailClient::materializeInlineImageUrls(const string & html) {
 
 void SmarterMailClient::sendMessage(const json & payload) {
     // No SMTP fallback/retry after an ambiguous submission: it could duplicate delivery.
-    requestJSON("/mail/message-put", "POST", payload, true);
+    const auto response = requestJSON("/mail/message-put", "POST", payload, true);
+    for (const char * key : {"success", "Success", "result", "Result"}) {
+        if (response.count(key) && response[key] == true) return;
+    }
+    throw unconfirmedSend();
 }
 
 void SmarterMailClient::uploadComposeAttachment(const string & guid, const string & filename,
                                                const string & contentType, const string & bytes) {
-    authenticate();
-    auto upload = [&]() {
-        CURL * request = CreateJSONRequest(baseUrl + "/mail/attachment/" + guid, "POST",
-                                          "Bearer " + tokenFor(account->id()));
+    const auto response = withToken([&](const string & token) {
+        CURL * request = CreateJSONRequest(baseUrl + "/mail/attachment/" + guid, "POST", "Bearer " + token);
         curl_easy_setopt(request, CURLOPT_TIMEOUT, composeRequestTimeout);
         unique_ptr<curl_mime, decltype(&curl_mime_free)> form(curl_mime_init(request), curl_mime_free);
         curl_mimepart * part = curl_mime_addpart(form.get());
@@ -414,13 +514,10 @@ void SmarterMailClient::uploadComposeAttachment(const string & guid, const strin
         curl_mime_type(part, contentType.c_str());
         curl_mime_data(part, bytes.data(), bytes.size());
         curl_easy_setopt(request, CURLOPT_MIMEPOST, form.get());
-        return PerformRequestWithStatus(request);
-    };
-    auto response = upload();
-    if (response.status == 401) {
-        authenticate(true);
-        response = upload();
-    }
+        const auto uploaded = PerformRequestWithStatus(request);
+        if (uploaded.status == 401) throw SyncException("smartermail-http-401", "Attachment upload returned HTTP 401", false);
+        return uploaded;
+    });
     if (response.status < 200 || response.status >= 300)
         throw SyncException("smartermail-attachment-upload", "SmarterMail rejected the attachment upload; no message was sent.", false);
     if (!response.body.empty()) {
@@ -587,7 +684,6 @@ SmarterMailMessageBody SmarterMailClient::messageBody(const string & folder, uin
 
 string SmarterMailClient::attachmentBytes(const json & attachment, const string & folder,
                                           uint32_t uid, size_t index) {
-    authenticate();
     const string suffix = "/api/v1";
     if (baseUrl.size() <= suffix.size() || baseUrl.substr(baseUrl.size() - suffix.size()) != suffix) {
         throw SyncException("smartermail-attachment-url", "SmarterMail server URL is invalid.", true);
@@ -635,21 +731,20 @@ string SmarterMailClient::attachmentBytes(const json & attachment, const string 
         "&uid=" + to_string(uid) + "&index=" + to_string(part) +
         "&ownerEmailAddress=" + encoded(account->emailAddress()));
 
-    auto run = [&]() -> string {
+    const string bytes = withToken([&](const string & token) -> string {
+        bool unauthorized = false;
         for (const auto & url : candidates) {
-            CURL * request = CreateJSONRequest(url, "GET", "Bearer " + tokenFor(account->id()));
+            CURL * request = CreateJSONRequest(url, "GET", "Bearer " + token);
             curl_easy_setopt(request, CURLOPT_TIMEOUT, 30L);
             curl_easy_setopt(request, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)(50LL * 1024 * 1024));
             HTTPResponse response = PerformRequestWithStatus(request);
             if (response.status >= 200 && response.status <= 209 && !response.body.empty() &&
                 response.body.size() <= 50ULL * 1024 * 1024) return response.body;
+            unauthorized = unauthorized || response.status == 401 || response.status == 403;
         }
+        if (unauthorized) throw SyncException("smartermail-http-401", "SmarterMail attachment returned HTTP 401", false);
         return {};
-    };
-    string bytes = run();
-    if (!bytes.empty()) return bytes;
-    authenticate(true);
-    bytes = run();
+    });
     if (!bytes.empty()) return bytes;
     throw SyncException("smartermail-attachment-unavailable",
         "SmarterMail could not provide the attachment.", true);
@@ -747,8 +842,8 @@ json SmarterMailClient::move(const string & folder, const vector<uint32_t> & uid
     return requestJSON("/mail/move-messages", "POST", {{"ownerEmailAddress", account->emailAddress()}, {"folder", folder}, {"UID", uids}, {"destinationFolder", destinationFolder}});
 }
 
-void SmarterMailClient::remove(const string & folder, const vector<uint32_t> & uids, bool moveToDeleted) {
-    requestJSON("/mail/delete-messages", "POST", {{"ownerEmailAddress", account->emailAddress()}, {"folder", folder}, {"UID", uids}, {"moveToDeleted", moveToDeleted}});
+json SmarterMailClient::remove(const string & folder, const vector<uint32_t> & uids, bool moveToDeleted) {
+    return requestJSON("/mail/delete-messages", "POST", {{"ownerEmailAddress", account->emailAddress()}, {"folder", folder}, {"UID", uids}, {"moveToDeleted", moveToDeleted}});
 }
 
 static pair<string, string> splitFolderPath(const string & path) {

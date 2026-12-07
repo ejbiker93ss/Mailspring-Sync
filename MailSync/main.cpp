@@ -150,7 +150,11 @@ void runForegroundSyncWorker() {
         try {
             fgWorker->configure();
             fgWorker->idleCycleIteration();
-            SharedDeltaStream()->endConnectionError(fgWorker->account->id());
+            // A SmarterMail iteration can finish without contacting the server, so
+            // only the background worker can say that the connection is back.
+            if (!fgWorker->account->usesSmarterMailAPI()) {
+                SharedDeltaStream()->endConnectionError(fgWorker->account->id());
+            }
         } catch (SyncException & ex) {
             exceptions::logCurrentExceptionWithStackTrace();
             if (!ex.isRetryable()) {

@@ -562,7 +562,11 @@ bool MailProcessor::retrievedMessageBody(Message * message, MessageParser * pars
     // enter transaction
     {
         MailStoreTransaction transaction{store, "retrievedMessageBody"};
-        
+
+        // The message was loaded before its body was requested. If it was removed
+        // meanwhile, there is nothing left to attach the body to.
+        if (account->usesSmarterMailAPI() && !message->refreshMutableState(store)) return true;
+
         // write body to the MessageBodies table
         SQLite::Statement insert(store->db(), "REPLACE INTO MessageBody (id, value, fetchedAt) VALUES (?, ?, datetime('now'))");
         insert.bind(1, message->id());

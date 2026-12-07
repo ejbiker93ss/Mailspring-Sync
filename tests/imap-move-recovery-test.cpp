@@ -125,14 +125,14 @@ int main(int argc, char ** argv) {
         assert(a->remoteUID() == 1 && a->clientFolderId() == first.id());
         assert(a->syncedAt() == 0);
     }
-    auto sm = std::make_shared<Account>(json{{"id", account->id()}, {"provider", "smartermail"},
-        {"settings", {{"smartermail_server", "https://unused.invalid"}}}});
+    auto sm = std::make_shared<Account>(json{{"id", account->id()}, {"provider", "smartermail"}, {"emailAddress", "me@example.invalid"},
+        {"settings", {{"smartermail_server", "https://127.0.0.1:1"}, {"imap_username", "me"}, {"imap_password", "test"}}}});
     late->setRemoteUID(UINT32_MAX - 1); store.save(late.get());
     TaskProcessor smTasks(sm, &store, nullptr);
     Task unresolved("ChangeFolderTask", sm->id(), {{"messageIds", {late->id()}}, {"folder", dest.toJSON()}});
     smTasks.performLocal(&unresolved);
-    smTasks.performRemote(&unresolved); // Must fail without any network request.
-    assert(unresolved.toJSON()["error"]["key"] == "move-unconfirmed");
+    smTasks.performRemote(&unresolved); // The server that knows its new UID is unreachable.
+    assert(!unresolved.toJSON()["error"].is_null());
     late = store.find<Message>(Query().equal("id", late->id()));
     assert(late->clientFolderId() == first.id() && late->syncUnsavedChanges() == 0 && late->syncedAt() == 0);
     assert(MoveResult::mapped(json{{"destinationUIDs", {{"1", "101"}}}}, 1) == 101);

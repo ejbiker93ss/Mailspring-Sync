@@ -742,8 +742,15 @@ void TaskProcessor::performRemote(Task * task) {
                 performRemoteDestroyCategory(task);
             
             } else if (cname == "SendDraftTask") {
-                performRemoteSendDraft(task);
-                
+                try {
+                    performRemoteSendDraft(task);
+                } catch (SyncException & ex) {
+                    // An interrupted submission is reported as unconfirmed, so this
+                    // is sign-in or an attachment upload: nothing was sent.
+                    if (!account->usesSmarterMailAPI() || !ex.isOffline()) throw;
+                    throw SyncException("smartermail-send-offline", ex.key, false);
+                }
+
             } else if (cname == "SyncbackMetadataTask") {
                 performRemoteSyncbackMetadata(task);
 
@@ -1001,6 +1008,10 @@ void TaskProcessor::settleMessageChanges(const vector<shared_ptr<Message>> & mes
             safe->setRemoteUID(unsafe->remoteUID());
             safe->setRemoteFolder(unsafe->remoteFolder());
             safe->setGraphId(unsafe->graphId());
+            // Without this the sync worker cannot tell which listed message is
+            // the moved one, and the conversation keeps an unusable stand-in.
+            if (unsafe->_data.count("smPendingMove")) safe->_data["smPendingMove"] = unsafe->_data["smPendingMove"];
+            else safe->_data.erase("smPendingMove");
         }
         int remaining = max(0, safe->syncUnsavedChanges() - 1);
         safe->setSyncUnsavedChanges(remaining);
@@ -1128,110 +1139,108 @@ void TaskProcessor::performRemoteMicrosoftGraphChange(Task * task) {
     }
 }
 
+// The message's current UID. Asks the server when it was just moved and the sync
+// worker hasn't recorded the new one. Returns zero when it can't be identified.
+static uint32_t currentSmarterMailUID(SmarterMailClient & client, Message & message) {
+    if (message.remoteUID() == 0 || MoveResult::isServerUID(message.remoteUID())) return message.remoteUID();
+    const string path = message.remoteFolder().value("path", "");
+    return path.empty() ? 0 : client.findMovedMessageUIDs(path, {SmarterMailCompose::identity(message)}).front();
+}
+
 void TaskProcessor::performRemoteSmarterMailChange(Task * task) {
     json & data = task->data();
-    string cname = task->constructorName();
+    const string cname = task->constructorName();
+    const bool updatesFolder = cname == "ChangeFolderTask";
     auto messages = inflateMessages(data).messages;
     SmarterMailClient client(account);
     shared_ptr<Folder> destination = nullptr;
     set<string> completed;
+    const auto settle = [&](const vector<shared_ptr<Message>> & batch) {
+        settleMessageChanges(batch, updatesFolder, false);
+        for (auto & msg : batch) completed.insert(msg->id());
+    };
     try {
-    if (cname == "ChangeFolderTask") {
-        destination = store->find<Folder>(Query().equal("id", data["folder"]["id"].get<string>()));
-        if (!destination) throw SyncException("invalid-smartermail-folder", "The SmarterMail destination folder is unavailable.", false);
-    }
-
-    map<string, vector<shared_ptr<Message>>> messagesByFolder;
-    bool unresolvedIdentity = false;
-    for (auto & message : messages) {
-        if (destination && message->remoteFolderId() == destination->id()) {
-            settleMessageChanges({message}, true, false);
-            completed.insert(message->id());
-            continue;
+        if (updatesFolder) {
+            destination = store->find<Folder>(Query().equal("id", data["folder"]["id"].get<string>()));
+            if (!destination) throw SyncException("invalid-smartermail-folder", "The SmarterMail destination folder is unavailable.", false);
         }
-        const string path = message->remoteFolder().value("path", "");
-        if (!MoveResult::uid(message->remoteUID()) || path.empty()) { unresolvedIdentity = true; continue; }
-        messagesByFolder[path].push_back(message);
-    }
-    for (auto & entry : messagesByFolder) {
-        for (auto batch : MailUtils::chunksOfVector(entry.second, 100)) {
-            vector<uint32_t> uids;
-            for (auto & msg : batch) uids.push_back(msg->remoteUID());
-            if (cname == "ChangeUnreadTask") client.markRead(entry.first, uids, !data["unread"].get<bool>());
-            else if (cname == "ChangeStarredTask") client.setFlagged(entry.first, uids, data["starred"].get<bool>());
-            else if (destination) {
-                // SmarterMail confirms a delete-to-Trash through delete-messages,
-                // but does not return the destination UID mapping supplied by a
-                // regular move. Do not route deletes through the move path and
-                // turn a successful server delete into an "unconfirmed" error.
-                // The sentinel keeps the item out of further mutations until the
-                // next Trash refresh reconciles its server-assigned UID.
-                if (destination->role() == "trash") {
-                    client.remove(entry.first, uids, true);
+
+        map<string, vector<shared_ptr<Message>>> messagesByFolder, movedByFolder;
+        for (auto & message : messages) {
+            // UID zero is an unsent draft that exists only on this computer. The
+            // rest of its conversation can move or change without it.
+            if (message->remoteUID() == 0 || (destination && message->remoteFolderId() == destination->id())) {
+                settle({message});
+                continue;
+            }
+            const bool ready = MoveResult::isServerUID(message->remoteUID());
+            (ready ? messagesByFolder : movedByFolder)[message->remoteFolder().value("path", "")].push_back(message);
+        }
+        bool unresolvedIdentity = false;
+        for (auto & entry : movedByFolder) {
+            vector<MoveResult::Identity> identities;
+            for (auto & msg : entry.second) identities.push_back(SmarterMailCompose::identity(*msg));
+            const auto uids = client.findMovedMessageUIDs(entry.first, identities);
+            for (size_t i = 0; i < uids.size(); ++i) {
+                if (!uids[i]) { unresolvedIdentity = true; continue; }
+                auto & msg = entry.second[i];
+                msg->setRemoteUID(uids[i]);
+                msg->_data.erase("smPendingMove");
+                messagesByFolder[entry.first].push_back(msg);
+            }
+        }
+
+        for (auto & entry : messagesByFolder) {
+            for (auto batch : MailUtils::chunksOfVector(entry.second, 100)) {
+                vector<uint32_t> uids;
+                for (auto & msg : batch) uids.push_back(msg->remoteUID());
+                if (cname == "ChangeUnreadTask") client.markRead(entry.first, uids, !data["unread"].get<bool>());
+                else if (cname == "ChangeStarredTask") client.setFlagged(entry.first, uids, data["starred"].get<bool>());
+                else if (destination) {
+                    // SmarterMail confirms a delete-to-Trash through delete-messages.
+                    const auto response = destination->role() == "trash"
+                        ? client.remove(entry.first, uids, true)
+                        : client.move(entry.first, uids, destination->path());
+                    set<uint32_t> assigned;
+                    size_t awaitingReconciliation = 0;
                     for (auto & msg : batch) {
-                        msg->_data["smPendingMove"] = {
-                            {"sourceFolder", entry.first},
-                            {"sourceUid", msg->remoteUID()},
-                            {"destinationFolder", destination->path()},
-                            {"acceptedAt", (int64_t)time(0)},
-                            {"messageId", SmarterMailHeaders::ids(msg->headerMessageId())}
-                        };
+                        const uint32_t sourceUid = msg->remoteUID();
+                        const uint32_t uid = MoveResult::mapped(response, sourceUid);
                         msg->setRemoteFolder(destination.get());
-                        msg->setRemoteUID(UINT32_MAX - 1);
-                    }
-                    settleMessageChanges(batch, true, false);
-                    for (auto & msg : batch) completed.insert(msg->id());
-                    continue;
-                }
-                const auto response = client.move(entry.first, uids, destination->path());
-                vector<shared_ptr<Message>> accepted;
-                set<uint32_t> assigned;
-                size_t awaitingReconciliation = 0;
-                for (auto & msg : batch) {
-                    uint32_t uid = MoveResult::mapped(response, msg->remoteUID());
-                    const uint32_t sourceUid = msg->remoteUID();
-                    msg->setRemoteFolder(destination.get());
-                    if (uid && assigned.insert(uid).second) {
-                        msg->setRemoteUID(uid);
-                        msg->_data.erase("smPendingMove");
-                    } else {
+                        if (uid && assigned.insert(uid).second) {
+                            msg->setRemoteUID(uid);
+                            msg->_data.erase("smPendingMove");
+                            continue;
+                        }
                         // A successful SmarterMail move commonly omits the new UID.
-                        // Do not scan a potentially huge destination folder or report
-                        // a false failure. The sentinel prevents later mutations from
-                        // targeting the stale source UID while normal bounded folder
-                        // synchronization discovers the authoritative destination row.
+                        // Don't report a false failure; the next folder listing
+                        // or the next action on the message discovers it.
                         msg->_data["smPendingMove"] = {
                             {"sourceFolder", entry.first},
                             {"sourceUid", sourceUid},
                             {"destinationFolder", destination->path()},
-                            {"acceptedAt", (int64_t)time(0)},
-                            {"messageId", SmarterMailHeaders::ids(msg->headerMessageId())}
+                            {"acceptedAt", (int64_t)time(0)}
                         };
-                        msg->setRemoteUID(UINT32_MAX - 1);
+                        msg->setRemoteUID(MoveResult::pendingMoveUID);
                         awaitingReconciliation++;
                     }
-                    accepted.push_back(msg);
+                    if (awaitingReconciliation) {
+                        logger->info("SmarterMail accepted {} move(s) without destination UID mappings; queued for reconciliation.", awaitingReconciliation);
+                    }
                 }
-                settleMessageChanges(accepted, true, false);
-                for (auto & msg : accepted) completed.insert(msg->id());
-                if (awaitingReconciliation) {
-                    logger->info("SmarterMail accepted {} move(s) without destination UID mappings; queued for reconciliation.", awaitingReconciliation);
-                }
-                continue;
+                settle(batch);
             }
-            settleMessageChanges(batch, false, false);
-            for (auto & msg : batch) completed.insert(msg->id());
         }
-    }
-    if (unresolvedIdentity) {
-        if (cname == "ChangeFolderTask")
-            throw SyncException("move-unconfirmed", "Some messages do not yet have usable server identities. Refresh both folders before retrying.", false);
-        throw SyncException("message-identity-unavailable", "Some messages need to synchronize before this change can be applied.", false);
-    }
+        if (unresolvedIdentity) {
+            if (updatesFolder)
+                throw SyncException("move-unconfirmed", "Some messages do not yet have usable server identities. Refresh both folders before retrying.", false);
+            throw SyncException("message-identity-unavailable", "Some messages need to synchronize before this change can be applied.", false);
+        }
     } catch (...) {
-        vector<shared_ptr<Message>> pending;
-        for (auto & msg : messages) if (!completed.count(msg->id())) pending.push_back(msg);
-        settleMessageChanges(pending, cname == "ChangeFolderTask", true);
+        vector<string> pendingIds;
+        for (auto & msg : messages) if (!completed.count(msg->id())) pendingIds.push_back(msg->id());
+        // Reload: the sync worker may have recorded a newer UID during the request.
+        settleMessageChanges(store->findLargeSet<Message>("id", pendingIds), updatesFolder, true);
         throw;
     }
 }
@@ -1319,16 +1328,17 @@ void TaskProcessor::performRemoteDestroyDraft(Task * task) {
 
     for (auto & stub : stubs) {
         if (stub->remoteUID() == 0) {
-            // An IMAP draft that never reached the server needs no remote delete.
+            // A draft that never reached the server needs no remote delete.
             // Finish its local cleanup instead of leaving an invisible row forever.
-            if (!account->usesSmarterMailAPI() && !account->usesMicrosoftGraph()) {
+            if (!account->usesMicrosoftGraph()) {
                 store->remove(stub.get());
             }
             continue; // not synced to server at all
         }
         if (account->usesSmarterMailAPI()) {
-            SmarterMailClient client(account);
-            client.remove(stub->remoteFolder().value("path", ""), {stub->remoteUID()});
+            if (MoveResult::isServerUID(stub->remoteUID())) {
+                SmarterMailClient(account).remove(stub->remoteFolder().value("path", ""), {stub->remoteUID()});
+            }
             store->remove(stub.get());
             continue;
         }
@@ -1963,10 +1973,20 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         if (multisend) throw SyncException("smartermail-multisend-unsupported", "Per-recipient customized sends are not supported by the native SmarterMail send operation. Disable tracking/customization and try again; no email was sent.", false);
         SmarterMailClient client(account);
         auto parent = SmarterMailCompose::resolveParent(*store, draft,
-            [&](const string & folder, const string & subject, const string & mid) {
-                return client.findMovedMessageUID(folder, subject, mid);
+            [&](const string & folder, const MoveResult::Identity & identity) -> uint32_t {
+                try {
+                    return client.findMovedMessageUIDs(folder, {identity}).front();
+                } catch (const SyncException & ex) {
+                    logger->warn("Could not look for the original message in {} ({})", folder, ex.key);
+                    return 0;
+                }
             });
         auto payload = SmarterMailCompose::payload(draft, account->emailAddress(), body, plaintext, parent.get());
+        if (!parent && draft.forwardedHeaderMessageId().empty()) {
+            // Adds nothing to new mail, which has no original.
+            SmarterMailCompose::applyThreadingHeaders(payload, draft, *store);
+            if (payload.count("inReplyTo")) logger->warn("The original message is not on SmarterMail; sending the reply with its own threading headers");
+        }
         const string composeGuid = SmarterMailCompose::guid();
         json attachments = json::array(), names = json::array();
         const auto files = draft.files();
@@ -2027,7 +2047,7 @@ void TaskProcessor::performRemoteSendDraft(Task * task) {
         client.sendMessage(payload);
         // The server owns the Sent copy and its IDs. Never IMAP-append a second
         // locally-built MIME copy or retry via SMTP after this point.
-        if (draft.remoteUID() && draft.remoteUID() <= UINT32_MAX - 5) {
+        if (MoveResult::isServerUID(draft.remoteUID())) {
             try { client.remove(draft.remoteFolder().value("path", ""), {draft.remoteUID()}); }
             catch (const SyncException & ex) {
                 logger->warn("SmarterMail sent the message; remote draft cleanup failed ({})", ex.key);
@@ -2524,7 +2544,7 @@ void TaskProcessor::performRemoteExpungeAllInFolder(Task * task) {
         SmarterMailClient client(account);
         for (auto block : MailUtils::chunksOfVector(messages, 200)) {
             vector<uint32_t> uids;
-            for (auto & message : block) if (message->remoteUID() <= UINT32_MAX - 5) uids.push_back(message->remoteUID());
+            for (auto & message : block) if (MoveResult::isServerUID(message->remoteUID())) uids.push_back(message->remoteUID());
             if (!uids.empty()) client.remove(path, uids, false);
             MailStoreTransaction transaction(store, "expungeSmarterMailFolder");
             for (auto & message : block) store->remove(message.get());
@@ -2589,7 +2609,8 @@ void TaskProcessor::performRemoteGetMessageRFC2822(Task * task) {
 
     Data * data = nullptr;
     if (account->usesSmarterMailAPI()) {
-        string raw = SmarterMailClient(account).rawMessage(msg->remoteFolder().value("path", ""), msg->remoteUID());
+        SmarterMailClient client(account);
+        string raw = client.rawMessage(msg->remoteFolder().value("path", ""), currentSmarterMailUID(client, *msg));
         data = Data::dataWithBytes(raw.data(), (unsigned int)raw.size());
     } else if (account->usesMicrosoftGraph()) {
         data = fetchMicrosoftGraphMIME(account, msg.get());
@@ -2752,7 +2773,8 @@ void TaskProcessor::performRemoteGetManyRFC2822(Task * task) {
             try {
                 Data * data = nullptr;
                 if (account->usesSmarterMailAPI()) {
-                    string raw = SmarterMailClient(account).rawMessage(folderPath, msg->remoteUID());
+                    SmarterMailClient client(account);
+                    string raw = client.rawMessage(folderPath, currentSmarterMailUID(client, *msg));
                     data = Data::dataWithBytes(raw.data(), (unsigned int)raw.size());
                 } else if (account->usesMicrosoftGraph()) {
                     data = fetchMicrosoftGraphMIME(account, msg.get());
